@@ -43,12 +43,18 @@ function mockHost() {
 }
 
 describe("SDK 提交", () => {
-  it("未处理的疑点阻断整个提交，不隐式导入部分记录", async () => {
+  it("待确认疑点不再阻塞提交，仅导入就绪行并报告未导入数量", async () => {
     const { host, submit } = mockHost();
     const restored = { 3: { excluded: false } };
     const reviewed = buildPreview(rows, accounts, [], mapping, restored);
-    expect((await submit(rows, mapping, restored, reviewed)).created).toBe(0);
-    expect(host.activities.saveMany).not.toHaveBeenCalled();
+    expect(reviewed[1].status).toBe("review");
+    const result = await submit(rows, mapping, restored, reviewed);
+    // P0：异常行不写入但不阻塞其余行；结果明确报告待处理数量。
+    expect(result.created).toBe(1);
+    expect(result.unconfirmed).toBe(1);
+    expect(result.message).toContain("未提交");
+    expect(host.activities.saveMany).toHaveBeenCalledTimes(1);
+    expect(host.activities.saveMany.mock.calls[0][0].creates).toHaveLength(1);
   });
   it("默认跳过的不计收支不进入保存请求", async () => {
     const { host, submit } = mockHost();

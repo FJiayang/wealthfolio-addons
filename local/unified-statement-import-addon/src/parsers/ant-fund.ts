@@ -17,6 +17,8 @@ function row(transaction: FundTransaction, fileName: string, lineNumber: number,
       date: leg?.date ? leg.date + "T00:00:00Z" : "",
       datePrecision: "date", amount: leg?.amount || "0", currency: "CNY",
       status: "已确认", direction: "投资", category: "", merchant: "蚂蚁基金",
+      // 平台标识取自文件内容（如标准投资 CSV 的 comment），供机构匹配使用。
+      platform: /天天基金/.test(transaction.purpose) ? "天天基金" : "蚂蚁基金",
       description: transaction.purpose, remark: "",
     },
   };

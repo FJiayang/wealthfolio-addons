@@ -64,6 +64,17 @@ import { StepNavigation } from "../components/step-navigation";
 import { StatementAssociations } from "./statement-associations";
 import { cancelSavedAssociation } from "../import/associations";
 import { investmentTreatment } from "../import/investments";
+import { bucketCounts, type SkippedReason } from "../import/buckets";
+import { StatementSkippedGroups, restoreSkippedEntries } from "./statement-skipped-groups";
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@wealthfolio/ui";
 import { StatementInvestmentReview, StatementInvestmentFunding, StatementSavedInvestments } from "./statement-investments";
 import { StatementFinalPreview } from "./statement-final-preview";
 type ImportStep = "upload" | "mapping" | "assets" | "preview" | "confirm" | "result";
@@ -150,6 +161,7 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
   const [selectedMappingRows, setSelectedMappingRows] = useState<string[]>([]);
   const [file, setFile] = useState<File | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [importSummaryOpen, setImportSummaryOpen] = useState(false);
   const [navigationError, setNavigationError] = useState("");
   const [submission, setSubmission] = useState<Awaited<
     ReturnType<ReturnType<typeof createSubmitter>>
@@ -176,9 +188,12 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
     [mappings, mappingChoices],
   );
   const [decisions, setDecisions] = useState<Decisions>({});
+  // 开关只决定银行流水是否识别为投资资金；基金文件始终按投资处理。
+  // 识别发生在 buildPreview，与解析解耦，因此添加文件后仍可随时切换。
   const [recognizeInvestments, setRecognizeInvestments] = useState(false);
   const importOptions = useMemo(() => ({ recognizeInvestments }), [recognizeInvestments]);
-  const hasInvestments = recognizeInvestments && rows.some((row) => row.source.investment);
+  // 识别资产步骤只在存在基金明细时出现；银行疑似投资行在映射步处理。
+  const hasInvestments = rows.some((row) => row.source.investment);
   const [step, setStep] = useState<ImportStep>("upload");
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -295,7 +310,15 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
     ),
   );
   const blockedCount = (counts.review ?? 0) + (counts.error ?? 0);
-  const pendingFunds = preview.some((entry) => entry.row.source.investment && ["review", "error"].includes(entry.status));
+  const buckets = bucketCounts(preview);
+  const skippedCount = buckets.skipped;
+  // 未勾选工作表的行不参与预览，但仍计入"未导入"可见范围。
+  const excludedSheets = documents.reduce(
+    (sum, doc) => sum + (selectedSheets[doc.fileId!]
+      ? doc.rows.filter((row) => !selectedSheets[doc.fileId!]!.includes(row.source.sheetName!)).length
+      : 0),
+    0,
+  );
   const incompleteInvestmentMappings = preview.flatMap((entry) => {
     if (["excluded", "duplicate"].includes(entry.status)) return [];
     const missing: string[] = [];
@@ -468,7 +491,6 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
     setMessage("");
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      if (format === "ant-fund" && !recognizeInvestments) throw new Error("请先开启识别投资交易流水");
       const parsed = await parseStatement(bytes, file.name, {
         channel: format || undefined,
         variantId: variantId || undefined,
@@ -500,7 +522,6 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
   }
 
   async function saveMappings() {
-    if (unresolvedMethods.length || unresolvedKinds.length || incompleteInvestmentMappings.length) return;
     setBusy(true);
     setError("");
     try {
@@ -560,7 +581,8 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
   }
 
   async function submit() {
-    if (submitting.current || blockedCount || !counts.ready) return;
+    // 只导入 ready 行；待确认/未导入行不写入，也不再阻塞整批提交。
+    if (submitting.current || !counts.ready) return;
     submitting.current = true;
     setBusy(true);
     setError("");
@@ -736,8 +758,12 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
     if (step === "upload") setStep("mapping");
     else if (step === "mapping") void saveMappings();
     else if (step === "assets") setStep("preview");
-    else if (step === "preview" && !blockedCount) setStep("confirm");
-    else if (step === "confirm") void submit();
+    else if (step === "preview") setStep("confirm");
+    else if (step === "confirm") {
+      // 有待确认或未导入记录时先给出一次汇总提示；全部就绪则直接导入。
+      if (blockedCount || skippedCount) setImportSummaryOpen(true);
+      else void submit();
+    }
   }
 
   return (
@@ -775,10 +801,7 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                       loaded &&
                       (step !== "upload" || rows.length > 0) &&
                       !evaluated.error &&
-                      (step === "upload" ||
-                        (step === "assets" ? !pendingFunds : step === "mapping"
-                          ? !unresolvedMethods.length && !unresolvedKinds.length && !incompleteInvestmentMappings.length
-                          : !!counts.ready && !blockedCount))
+                      (step !== "preview" || !!counts.ready)
                     }
                     nextLabel={
                       step === "confirm"
@@ -815,11 +838,11 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
               {step === "upload" && (
                 <div className="space-y-4">
                   <div className="flex items-center gap-2 text-sm">
-                    <Switch id="recognize-investments" aria-label="识别投资交易流水" checked={recognizeInvestments} disabled={busy || documents.length > 0}
+                    <Switch id="recognize-investments" aria-label="识别投资交易流水" checked={recognizeInvestments} disabled={busy}
                       onCheckedChange={(checked) => setRecognizeInvestments(checked === true)} />
                     <label htmlFor="recognize-investments">识别投资交易流水</label>
                   </div>
-                  <p className="text-muted-foreground text-sm">开启后识别疑似投资资金和基金明细；请在映射页确认流水性质、方向及账户。添加文件后本次不能切换。</p>
+                  <p className="text-muted-foreground text-sm">开启后银行流水中的疑似投资按资金转账处理，需确认投资账户；关闭时按普通收支导入。基金文件始终按投资明细处理，添加文件后也可随时切换。</p>
                   <Input
                     aria-label="来源账户标识"
                     placeholder="银行账单缺少账号时，填写稳定的来源账户标识；不要使用文件名"
@@ -831,7 +854,7 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                     label="流水格式"
                     value={format}
                     disabled={busy}
-                    options={statementParsers.filter((candidate) => recognizeInvestments || candidate.id !== "ant-fund").map((candidate) => ({
+                    options={statementParsers.map((candidate) => ({
                       value: candidate.id,
                       label: `${candidate.displayName} ${candidate.formats.map((format) => format.toUpperCase()).join(" / ")}`,
                     }))}
@@ -1388,9 +1411,28 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                       }}
                     />
                   )}
+                  {step === "preview" && (
+                    <StatementSkippedGroups
+                      preview={preview}
+                      accounts={accountOptions}
+                      busy={busy}
+                      excludedSheets={excludedSheets}
+                      onRestore={(reason: SkippedReason, entries) => {
+                        const patch = restoreSkippedEntries(reason, entries);
+                        if (!Object.keys(patch).length) return;
+                        setDecisions((current) => {
+                          const next = { ...current };
+                          for (const [key, decision] of Object.entries(patch))
+                            next[key] = { ...next[key], ...decision, confirmed: false };
+                          return next;
+                        });
+                        setMessage("已恢复所选分组，请在上方表格中核对后导入。");
+                      }}
+                    />
+                  )}
                   {blockedCount > 0 && (
                     <AlertFeedback variant="warning" title="需要处理">
-                      还有 {n(blockedCount)} 笔错误或待核对记录，请修改、核对或跳过。
+                      还有 {n(blockedCount)} 笔待确认或错误记录。这些行不会写入，但不影响其余记录导入；可在上方表格修改、核对或跳过。
                     </AlertFeedback>
                   )}
                   {step === "confirm" && activityCounts.size > 0 && (
@@ -1477,7 +1519,36 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
             </ImportWizardLayout>
           </div>
         </PageContent>
-        <CancelConfirmationDialog
+        <AlertDialog open={importSummaryOpen} onOpenChange={setImportSummaryOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认导入 {n(counts.ready ?? 0)} 笔</AlertDialogTitle>
+            <AlertDialogDescription>
+              {`将导入 ${n(counts.ready ?? 0)} 笔。另有 ${n(blockedCount)} 笔待确认、${n(skippedCount + excludedSheets)} 笔未导入，这些不会写入，可在结果页或返回预览继续处理。`}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel
+              onClick={() => {
+                setStep("preview");
+                setStatusFilter("review");
+              }}
+            >
+              查看待确认
+            </AlertDialogCancel>
+            <Button
+              disabled={busy}
+              onClick={() => {
+                setImportSummaryOpen(false);
+                void submit();
+              }}
+            >
+              仍然导入
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <CancelConfirmationDialog
           open={confirmOpen}
           onOpenChange={(open) => {
             setConfirmOpen(open);

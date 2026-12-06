@@ -4,6 +4,7 @@ import { toImportRequest, unitPrice } from "../ant-fund/import-model";
 import { compare } from "../parsers/decimal";
 import type { StatementRow, StatementSource } from "../parsers/types";
 import { METADATA_KEY, activityDate, readSources, rowKey, sourceKey, sourcesConflict, type Decisions, type ExistingActivity, type PreviewRow, type RowDecision } from "./ledger";
+import { classifyWalletSource } from "./wallet";
 
 export interface ImportOptions { recognizeInvestments?: boolean }
 export interface InvestmentLink {
@@ -24,31 +25,38 @@ const value = (activity: { metadata?: unknown }): Value => (activity.metadata as
 const day = (date: string) => date.slice(0, 10).replaceAll("/", "-");
 const isBank = (source: StatementSource) => !["alipay", "wechat", "jd", "mt", "ant-fund"].includes(source.system);
 
+// 机构识别：基金侧平台标识来自文件（StatementSource.platform），银行侧对手为
+// 基金销售/管理/理财公司时给出规范化的机构键，不再一律判为 undefined。
+// 已知平台使用稳定键；其余基金公司按公司名兜底，便于同名机构两侧相等。
+const institutionAliases: [RegExp, string][] = [
+  [/蚂蚁[^\s]*基金|支付宝基金/, "ant-fund"],
+  [/天天基金/, "tiantian"],
+  [/招银理财/, "cmb-wealth"],
+];
 export function investmentInstitution(source: StatementSource): string | undefined {
-  const text = source.system === "ant-fund" ? "蚂蚁基金" : `${source.merchant} ${source.description} ${source.txType ?? ""}`;
-  if (/蚂蚁.*基金|支付宝基金/.test(text)) return "ant-fund";
-  if (/天天基金/.test(text)) return "tiantian";
-  if (/招银理财/.test(text)) return "cmb-wealth";
-  return undefined;
+  const text = `${source.platform ?? ""} ${source.merchant} ${source.description} ${source.txType ?? ""}`;
+  for (const [pattern, key] of institutionAliases) if (pattern.test(text)) return key;
+  const company = /基金销售|基金管理|理财有限|理财股份|证券/.test(text);
+  if (!company) return undefined;
+  return `fund:${(source.platform || source.merchant || source.description).normalize("NFKC").trim()}`;
 }
 export function isInvestmentCash(row: StatementRow): boolean {
-  return !row.source.investment && (/基金|理财|证券|申购|赎回/.test(`${row.source.txType ?? ""} ${row.source.description} ${row.source.merchant}`) ||
-    (row.source.system === "cmb" && /朝朝宝/.test(row.source.description)));
+  // 钱包白名单优先：朝朝宝、余额宝划转及货基快赎不是投资候选。
+  if (row.walletRule || classifyWalletSource(row.source)) return false;
+  return !row.source.investment && /基金|理财|证券|申购|赎回/.test(`${row.source.txType ?? ""} ${row.source.description} ${row.source.merchant}`);
 }
 export type InvestmentTreatment = "transfer" | "income" | "expense";
 export function investmentTreatment(row: StatementRow, decision: RowDecision): InvestmentTreatment | undefined {
   if (decision.investmentTreatment) return decision.investmentTreatment;
+  if (row.walletRule || classifyWalletSource(row.source)) return undefined;
   const text = `${row.source.txType ?? ""} ${row.source.description}`;
   if (/收益|分红|利息|管理费|手续费|服务费|税费|费用/.test(text)) return undefined;
-  if (row.source.system === "cmb" && /^朝朝宝\s*转[入出]$/.test(row.source.description.trim())) return "transfer";
   return /申购|赎回|买入|卖出/.test(text) ? "transfer" : undefined;
 }
 export function investmentCashKind(row: StatementRow): "transferIn" | "transferOut" | undefined {
   if (row.kind === "income" || row.kind === "transferIn" || row.source.direction === "收入") return "transferIn";
   if (row.kind === "expense" || row.kind === "transferOut" || row.source.direction === "支出") return "transferOut";
   const text = `${row.source.txType ?? ""} ${row.source.description}`;
-  if (row.source.system === "cmb" && /^朝朝宝\s*转出$/.test(row.source.description.trim())) return "transferIn";
-  if (row.source.system === "cmb" && /^朝朝宝\s*转入$/.test(row.source.description.trim())) return "transferOut";
   if (/赎回|卖出/.test(text)) return "transferIn";
   if (/申购|买入|购买/.test(text)) return "transferOut";
   return undefined;

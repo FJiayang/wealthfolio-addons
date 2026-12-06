@@ -9,9 +9,9 @@ import type { ActivityBulkMutationRequest } from "@wealthfolio/addon-sdk";
 
 const header = "记账日期,货币,交易金额,联机余额,交易摘要,对手信息";
 const transactions = [
-  "2025-01-01,CNY,100.00,100.00,朝朝宝转出,虚构理财",
+  "2025-01-01,CNY,100.00,100.00,基金赎回,虚构理财",
   "2025-01-01,CNY,-100.00,0.00,一网通支付,虚构基金公司",
-  "2025-01-01,CNY,100.00,100.00,朝朝宝转出,虚构理财",
+  "2025-01-01,CNY,100.00,100.00,基金赎回,虚构理财",
   "2025-01-01,CNY,-100.00,0.00,一网通支付,虚构基金公司",
 ];
 const accounts = [account(), account("wealth", "SECURITIES"), account("fund", "SECURITIES")];

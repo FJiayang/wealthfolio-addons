@@ -32,10 +32,12 @@ export interface Submission {
 }
 
 // The confirmation view and the actual write must use the same mutations.
+// 只提交 ready 行；待确认、未导入及错误行不写入，也不阻塞其余行（P0）。
 export function pendingMutations(preview: PreviewRow[]) {
+  const ready = preview.filter((entry) => entry.status === "ready");
   return {
-    creates: preview.flatMap((entry) => entry.creates ?? (entry.create ? [entry.create] : [])),
-    updates: preview.flatMap((entry) => entry.updates ?? []),
+    creates: ready.flatMap((entry) => entry.creates ?? (entry.create ? [entry.create] : [])),
+    updates: ready.flatMap((entry) => entry.updates ?? []),
   };
 }
 
@@ -65,13 +67,7 @@ export function createSubmitter(host: ImportHost) {
           message: "已有账目或账户状态发生变化，预览已刷新，请重新确认。",
         };
       const { creates, updates } = pendingMutations(preview);
-      if (preview.some((entry) => entry.status === "error" || entry.status === "review"))
-        return {
-          outcome: "changed",
-          preview,
-          created: 0,
-          message: "请先处理所有错误和待核对记录，或明确跳过后再提交。",
-        };
+      const unconfirmed = preview.filter((entry) => entry.status === "error" || entry.status === "review").length;
       if (!creates.length && !updates.length)
         return { outcome: "empty", preview, created: 0, message: "没有可导入的记录。" };
       let response: ActivityBulkMutationResult;
@@ -118,7 +114,8 @@ export function createSubmitter(host: ImportHost) {
         preview: refreshed,
         created: response.created.length,
         updated: response.updated.length,
-        message: `已新增 ${response.created.length} 笔${response.updated.length ? `，更新关联 ${response.updated.length} 笔` : ""}。重复、排除及未确认记录未提交。`,
+        unconfirmed,
+        message: `已新增 ${response.created.length} 笔${response.updated.length ? `，更新关联 ${response.updated.length} 笔` : ""}。${unconfirmed ? `${unconfirmed} 笔待确认记录` : "重复、排除及未确认记录"}未提交，可返回预览继续处理。`,
       };
     } finally {
       busy = false;

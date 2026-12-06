@@ -4,7 +4,7 @@ import { account, activity, csvRow, HEADER } from "../test-fixtures";
 import { parseStatement, parseStatementSync } from "../parsers";
 import type { StatementRow } from "../parsers/types";
 import { buildPreview, rowKey, type Decisions, type ExistingActivity } from "./ledger";
-import { cancelInvestmentLink, investmentCashKind, investmentNodes, investmentSignature, investmentTreatment, isInvestmentCash, legKey, linkSavedInvestment } from "./investments";
+import { cancelInvestmentLink, investmentNodes, investmentSignature, investmentTreatment, isInvestmentCash, legKey, linkSavedInvestment } from "./investments";
 import { createSubmitter } from "./session";
 import { mappingKey } from "./account-matching";
 
@@ -73,31 +73,25 @@ describe("投资资金及基金交易", () => {
     row.kind = "transferOut";
     expect(preview([row], [], choice)[0]).toMatchObject({ status: "review", reason: "请确认转账方向及实际账户，不得作为普通收支导入" });
   });
-  it.each([
-    ["朝朝宝转出", "income", "收入", "transferIn"],
-    ["朝朝宝转入", "expense", "支出", "transferOut"],
-  ] as const)("招商 %s 识别为投资资金并按银行卡方向生成两侧", (description, kind, direction, expected) => {
+  it.each(["朝朝宝转出", "朝朝宝转入"])("招商 %s 属于钱包划转，默认不入账且不是投资候选", (description) => {
     const row = bank();
-    Object.assign(row.source, { description, direction, merchant: "虚构商户" });
-    row.kind = kind;
-    expect(isInvestmentCash(row)).toBe(true);
-    expect(investmentTreatment(row, {})).toBe("transfer");
-    expect(investmentCashKind(row)).toBe(expected);
+    Object.assign(row.source, { description, merchant: "虚构商户" });
+    expect(isInvestmentCash(row)).toBe(false);
+    expect(investmentTreatment(row, {})).toBeUndefined();
     const entry = preview([row])[0];
-    expect(entry.status).toBe("ready");
-    expect(entry.creates?.map((create) => create.activityType)).toEqual(
-      expected === "transferIn" ? ["TRANSFER_IN", "TRANSFER_OUT"] : ["TRANSFER_OUT", "TRANSFER_IN"],
-    );
+    expect(entry).toMatchObject({ status: "excluded", skip: "wallet" });
+    expect(entry.reason).toContain("钱包内部划转");
+    expect(entry.creates).toBeUndefined();
   });
-  it("朝朝宝收益仍须人工选择，其他渠道不依赖该招商专用规则", () => {
+  it("朝朝宝转出收益同样归入钱包划转，非朝朝宝理财仍是投资候选", () => {
     const row = bank();
     Object.assign(row.source, { description: "朝朝宝转出收益", merchant: "虚构商户" });
     expect(investmentTreatment(row, {})).toBeUndefined();
-    expect(preview([row])[0].status).toBe("review");
-    row.source.system = "alipay";
-    row.source.description = "朝朝宝转出";
-    expect(isInvestmentCash(row)).toBe(false);
-    expect(investmentTreatment(row, {})).toBeUndefined();
+    expect(preview([row])[0]).toMatchObject({ status: "excluded", skip: "wallet" });
+    row.source.description = "申购";
+    row.source.merchant = "民生理财有限责任公司";
+    expect(isInvestmentCash(row)).toBe(true);
+    expect(investmentTreatment(row, {})).toBe("transfer");
   });
   it.each(["理财收益发放", "基金现金分红", "证券账户管理费", "基金商品消费"])("%s 仅作为候选，不自动生成转账", (description) => {
     const row = bank();
@@ -128,7 +122,7 @@ describe("投资资金及基金交易", () => {
     row.error = "金额错误"; row.parseStatus = "fatal";
     expect(preview([row], [], choice)[0]).toMatchObject({ status: "error", reason: "金额错误" });
     row.error = undefined; row.excluded = true; row.source.status = "交易关闭";
-    expect(preview([row], [], choice)[0]).toMatchObject({ status: "excluded", reason: "交易关闭" });
+    expect(preview([row], [], choice)[0]).toMatchObject({ status: "excluded", reason: "交易关闭，未导入", skip: "closed" });
   });
   it("方向未知的投资资金必须选择方向，投资账户不能与资金账户相同", () => {
     const row = bank();
@@ -140,22 +134,26 @@ describe("投资资金及基金交易", () => {
     choice[rowKey(row)].investmentAccountId = "cash";
     expect(preview([row], [], choice)[0]).toMatchObject({ status: "review", reason: "请确认资金转账对应的投资账户" });
   });
-  it("默认不开启投资识别，也不生成基金活动", () => {
+  it("基金文件本身即表达投资意图，与识别开关无关", () => {
     const row = fund();
-    expect(buildPreview([row], accounts, [], {}, {})[0]).toMatchObject({
-      status: "excluded", reason: "请返回上传步骤，勾选‘识别投资交易流水’后重新读取文件。",
-    });
+    const [entry] = buildPreview([row], accounts, [], {}, {});
+    expect(entry.status).not.toBe("excluded");
+    expect(entry.reason).not.toContain("勾选‘识别投资交易流水’");
+    expect(entry.status).toBe("review");
   });
-  it("银行投资资金关闭时引导开启，开启后沿用资金账户核对及转账", async () => {
+  it("关闭开关时银行投资行按普通收支导入，开启后生成资金转账", async () => {
     const document = await parseStatement(new TextEncoder().encode([
       "记账日期,货币,交易金额,联机余额,交易摘要,对手信息",
       "2025-01-01,CNY,-100.00,900.00,申购,虚构理财有限责任公司",
-      "2025-01-02,CNY,50.00,950.00,基金快速赎回,虚构基金公司",
+      "2025-01-02,CNY,50.00,950.00,基金赎回,虚构基金公司",
     ].join("\n")), "synthetic-bank.csv", { sourceAccount: "synthetic-card" });
     const rows = document.rows;
-    expect(rows[0].parseStatus).toBe("softSkip");
+    // 解析层不再因投资关键词默认跳过。
+    expect(rows[0].parseStatus).toBe("ok");
     const mappings = Object.fromEntries(rows.map((row) => [mappingKey(row.source), "cash"]));
-    expect(buildPreview(rows, accounts, [], mappings, {}).every((entry) => entry.status === "excluded" && entry.reason.includes("勾选‘识别投资交易流水’"))).toBe(true);
+    expect(buildPreview(rows, accounts, [], mappings, {}).map((entry) => [entry.status, entry.create?.activityType])).toEqual([
+      ["ready", "WITHDRAWAL"], ["ready", "DEPOSIT"],
+    ]);
     expect(buildPreview(rows, accounts, [], mappings, decisions(rows), [], options).map((entry) => [entry.status, entry.create?.activityType])).toEqual([
       ["ready", "TRANSFER_OUT"], ["ready", "TRANSFER_IN"],
     ]);
@@ -163,15 +161,13 @@ describe("投资资金及基金交易", () => {
     rows[0].parseStatus = "fatal";
     expect(buildPreview([rows[0]], accounts, [], mappings, {})[0]).toMatchObject({ status: "error", reason: "金额格式错误" });
   });
-  it("支付宝基金流水关闭时引导开启，手动恢复也不能作为普通收支导入", () => {
+  it("支付宝基金流水关闭时按普通收支处理，已关闭交易恢复后仍需确认", () => {
     const row = parseStatementSync(new TextEncoder().encode([HEADER, csvRow({ direction: "不计收支", description: "基金申购" })].join("\n")), "synthetic.csv").rows[0];
     const choice = { [rowKey(row)]: { excluded: false, accountId: "cash", kind: "expense" as const } };
-    expect(buildPreview([row], accounts, [], {}, choice)[0]).toMatchObject({
-      status: "excluded", reason: "请返回上传步骤，勾选‘识别投资交易流水’后重新读取文件。",
-    });
+    expect(buildPreview([row], accounts, [], {}, choice)[0]).toMatchObject({ status: "ready", kind: "expense" });
     row.excluded = true;
     row.source.status = "交易关闭";
-    expect(buildPreview([row], accounts, [], {}, choice)[0].reason).toBe("交易关闭");
+    expect(buildPreview([row], accounts, [], {}, choice)[0]).toMatchObject({ status: "review", reason: "交易已关闭或已撤销，确认无误后才会导入" });
   });
   it("银行资金转账双边与基金买入分别记账，手续费只计算一次", () => {
     const rows = [bank(), fund()], entries = preview(rows);

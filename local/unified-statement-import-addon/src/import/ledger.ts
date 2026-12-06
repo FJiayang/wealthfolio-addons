@@ -13,6 +13,8 @@ import { getStatementParser } from "../parsers";
 import { decimal, compare } from "../parsers/decimal";
 import { applyRules, type ImportRule } from "./rules";
 import { resolveAccount, type Mappings } from "./account-matching";
+import { classifyWalletSource, walletSkipReason } from "./wallet";
+import type { SkippedReason } from "./buckets";
 export type { Mappings } from "./account-matching";
 
 export const METADATA_KEY = "unifiedStatementImport";
@@ -31,6 +33,8 @@ export function activityDate(activity: ExistingActivity): string {
 }
 export interface RowDecision {
   identityNewFor?: string;
+  // D14：投顾调仓默认跳过，用户显式选择后才导入。
+  includeRebalance?: boolean;
   investmentTreatment?: InvestmentTreatment;
   fundLegs?: DraftLeg[];
   fundAssets?: Record<string, AssetResolutionInput>;
@@ -63,6 +67,8 @@ export interface PreviewRow {
   amount: string;
   status: PreviewStatus;
   reason: string;
+  // 未导入原因分类，供“未导入”清单分组；重复/格式错误由 buckets 兜底归类。
+  skip?: SkippedReason;
   create?: ActivityCreate;
   creates?: ActivityCreate[];
   existingIds?: string[];
@@ -171,6 +177,7 @@ export function readSources(activity: ExistingActivity): StatementSource[] {
       ].some((key) => typeof source[key] !== "string") ||
       [
         "variantId",
+        "platform",
         "sourceAccount",
         "sheetName",
         "balance",
@@ -220,12 +227,24 @@ export function buildPreview(
   options: ImportOptions = {},
 ): PreviewRow[] {
   rows = rows.map((row) => {
+    // 钱包白名单优先于投资关键词：朝朝宝、余额宝划转默认不入账，余额宝收益记为收入。
+    const wallet = classifyWalletSource(row.source);
+    if (wallet && !row.error && row.parseStatus !== "fatal") {
+      if (wallet.class === "income")
+        return { ...row, walletRule: wallet.rule, kind: "income" as const, transfer: false,
+          defaultExcluded: false, unsupportedReason: undefined,
+          parseStatus: row.parseStatus === "hardSkip" ? row.parseStatus : "ok" as const,
+          skipReason: walletSkipReason(wallet) };
+      return { ...row, walletRule: wallet.rule, investmentCandidate: false, transfer: false,
+        defaultExcluded: true, unsupportedReason: undefined,
+        parseStatus: row.parseStatus === "hardSkip" ? row.parseStatus : "softSkip" as const,
+        skipReason: walletSkipReason(wallet) };
+    }
+    // 投资关键词只打标签；开关关闭时按普通收支处理，不再排除整行。
     if (!options.recognizeInvestments || !isInvestmentCash(row) || row.error || row.excluded || row.parseStatus === "fatal" || row.parseStatus === "hardSkip") return row;
     const treatment = investmentTreatment(row, decisions[rowKey(row)] ?? {});
-    const investmentOnlySkip = row.unsupportedReason?.includes("勾选‘识别投资交易流水’") ?? false;
-    const canRestore = Boolean(treatment && (!row.unsupportedReason || investmentOnlySkip));
+    const canRestore = Boolean(treatment && !row.unsupportedReason);
     return { ...row, investmentCandidate: true,
-      unsupportedReason: investmentOnlySkip && treatment ? undefined : row.unsupportedReason,
       defaultExcluded: canRestore ? false : row.defaultExcluded,
       parseStatus: canRestore && row.parseStatus === "softSkip" ? "ok" as const : row.parseStatus,
       transfer: treatment === "transfer" ? true : treatment ? false : row.transfer,
@@ -291,23 +310,30 @@ export function buildPreview(
       status: PreviewStatus,
       reason: string,
       create?: ActivityCreate,
-    ): PreviewRow => ({ row, accountId, kind, amount, status, reason, create });
+      skip?: SkippedReason,
+    ): PreviewRow => ({ row, accountId, kind, amount, status, reason, create, ...(skip ? { skip } : {}) });
     const hardSkip = row.parseStatus === "hardSkip" || row.excluded;
-    if (hardSkip || decision.excluded)
-      return result("excluded", hardSkip ? source.status || "交易关闭" : "用户排除");
+    // 显式人工排除优先于默认硬跳过。
+    if (decision.excluded) return result("excluded", "用户排除", undefined, "user");
+    // 已关闭/已撤销流水默认不入账，但可人工恢复；恢复后仍需确认。
+    if (hardSkip && decision.excluded !== false)
+      return result("excluded", `${source.status || "交易关闭"}，未导入`, undefined, "closed");
+    if (row.walletRule && row.defaultExcluded && decision.excluded !== false)
+      return result("excluded", row.skipReason ?? "钱包内部划转，默认不入账", undefined, "wallet");
     if (row.investmentCandidate && !investmentTreatment(row, decision))
       return result("review", "疑似投资相关流水，请选择处理方式");
-    if (!options.recognizeInvestments && (source.investment || isInvestmentCash(row)) && !row.error)
-      return result("excluded", "请返回上传步骤，勾选‘识别投资交易流水’后重新读取文件。");
     if (
       (row.parseStatus ? row.parseStatus === "softSkip" : row.defaultExcluded) &&
       decision.excluded !== false
     )
-      return result("excluded", row.skipReason ?? "不计收支，默认跳过个人记账");
+      return result("excluded", row.skipReason ?? "不计收支，默认跳过个人记账", undefined,
+        row.walletRule ? "wallet" : row.transfer ? "transfer-default" : "neutral");
     if (rule.ignored && decision.excluded !== false)
-      return result("excluded", `规则忽略：${rule.matched.join("、")}`);
+      return result("excluded", `规则忽略：${rule.matched.join("、")}`, undefined, "rule");
     if (source.investment) {
-      if (!options.recognizeInvestments) return result("excluded", "请返回上传步骤，勾选‘识别投资交易流水’后重新读取文件。");
+      // D14：投顾调仓属于货币基金份额互换，默认跳过；可在“未导入”清单中恢复。
+      if (/调仓/.test(source.investment.purpose) && decision.includeRebalance !== true)
+        return result("excluded", "投顾调仓（货币基金份额互换），默认不导入；恢复后可按转换明细核对", undefined, "rebalance");
       if (batch.get(sourceKey(source))?.some((other) => sourcesConflict(source, other)))
         return result("error", "同批基金订单来源内容冲突，请核对");
       if (seen.has(sourceKey(source))) return result("duplicate", "本批次已有相同基金订单");
@@ -379,10 +405,10 @@ export function buildPreview(
       return result("review", "已有投资资金转账缺少对侧，请先核对历史流水");
     if (hasMain && (!hasSourceFee || hasFee) && !repairFunding)
       return {
-        ...result("duplicate", "此订单已经导入，保留现有账目"),
+        ...result("duplicate", "此订单已经导入，保留现有账目", undefined, "duplicate"),
         existingIds: matches.map((match) => match.id),
       };
-    if (seen.has(key)) return result("duplicate", "本批次已有相同订单");
+    if (seen.has(key)) return result("duplicate", "本批次已有相同订单", undefined, "duplicate");
     // Only claim a batch key when a row can actually be submitted.
     if (!kind) return result("review", "请选择收入、支出或退款");
     const account = accountsById.get(accountId);
@@ -394,6 +420,8 @@ export function buildPreview(
       return result("error", "确认金额格式不正确");
     }
     if (amount === "0.00") return result("review", "零金额记录不提交");
+    if (hardSkip && !decision.confirmed)
+      return result("review", "交易已关闭或已撤销，确认无误后才会导入");
     if (row.reviewReason && !decision.confirmed) return result("review", row.reviewReason);
     // Investment funding has its direction and both accounts configured in the
     // mapping step. Ordinary transfers still require a separate confirmation.
@@ -470,7 +498,8 @@ export function buildPreview(
       existingIds: matches.map((match) => match.id),
     };
   });
-  if (options.recognizeInvestments) {
+  // 基金文件本身即表达投资意图；银行行只有开启识别时才生成投资资金转账。
+  if (options.recognizeInvestments || preview.some((entry) => entry.row.source.investment)) {
     for (const entry of preview)
       if (entry.row.investmentCandidate && investmentTreatment(entry.row, decisions[rowKey(entry.row)] ?? {}) === "transfer")
         addFundingCounterpart(entry, decisions[rowKey(entry.row)] ?? {}, accounts,
