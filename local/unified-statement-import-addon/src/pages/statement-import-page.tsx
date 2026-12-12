@@ -1,3 +1,6 @@
+import { MatchReview } from "./statement-match-review";
+import { executeRepairs, finishRepair, pendingPairs } from "../import/repair";
+import { indexHistoricalActivities } from "../import/ledger";
 import {
   ImportWizardLayout,
   CancelConfirmationDialog,
@@ -186,6 +189,11 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
   const [activities, setActivities] = useState<ExistingActivity[]>([]);
   const [statement, setStatement] = useState<StatementDocument | null>(null);
   const [showFilePreview, setShowFilePreview] = useState(false);
+  const fileStats=useMemo(()=>new Map(documents.map(doc=>{
+    const days=doc.rows.map(r=>r.source.originalTime?.slice(0,10)).filter(Boolean).sort();
+    const ids = [...new Set(doc.rows.map(r=>r.source.sourceAccount || r.source.accountHint).filter(Boolean))];
+    return [doc.fileId,[ids.join("、"),days[0],days.at(-1)].filter(Boolean).join(" · ")];
+  })),[documents]);
   const rows = useMemo(
     () =>
       documents.flatMap((doc) =>
@@ -263,10 +271,14 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
     value: account.id,
     label: `${account.name} · ${accountTypes[account.accountType]} · ${account.currency}`,
   }));
+  const history = useMemo(()=>{
+    try { return indexHistoricalActivities(activities); } catch { return undefined; }
+  },[activities]);
+  const unfinished = useMemo(()=>pendingPairs(activities),[activities]);
   const evaluated = useMemo(() => {
     try {
       return {
-        preview: buildPreview(rows, accounts, activities, effectiveMappings, decisions, rules, importOptions),
+        preview: buildPreview(rows, accounts, activities, effectiveMappings, decisions, rules, {...importOptions,history}),
         error: "",
       };
     } catch (cause) {
@@ -275,7 +287,7 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
         error: cause instanceof Error ? cause.message : "来源信息无法读取。",
       };
     }
-  }, [rows, accounts, activities, effectiveMappings, decisions, rules, importOptions]);
+  }, [rows, accounts, activities, effectiveMappings, decisions, rules, importOptions, history]);
   const preview = evaluated.preview;
   const counts = Object.fromEntries(
     Object.keys(labels).map((status) => [
@@ -364,6 +376,13 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
     }
     return missing.length ? [{ entry, missing }] : [];
   });
+  const canSkipMapping = !!paymentMethods.length && paymentMethods.every(key=>!!mappings[key]) &&
+    !preview.some(e=>!e.kind && e.status==="review") && !unresolvedMethods.length && !incompleteInvestmentMappings.length && !preview.some(e=>e.skip==="investment-off");
+  const needAssets = preview.some(e=>e.row.source.investment && e.status==="review" && !e.groups?.length);
+  function openReview() {
+    setBucketFilter(buckets.attention && buckets.ready ? "attention":"");
+    setStep("preview");
+  }
   const investmentIssueCounts = new Map<string, number>();
   for (const { missing } of incompleteInvestmentMappings)
     for (const issue of missing) investmentIssueCounts.set(issue, (investmentIssueCounts.get(issue) ?? 0) + 1);
@@ -515,11 +534,13 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
     setError("");
     setMessage("");
     const errors: string[] = [];
+    const parsedFiles: StatementDocument[]=[];
     try {
       for (const nextFile of files) {
-        const bytes = new Uint8Array(await nextFile.arrayBuffer());
         const fileId = String(++uploadSequence.current);
+        let bytes = new Uint8Array();
         try {
+          bytes = new Uint8Array(await nextFile.arrayBuffer());
           const parsed = await parseStatement(bytes, nextFile.name, {
             channel: format || undefined,
             variantId: variantId || undefined,
@@ -533,9 +554,7 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
             throw new Error(`${nextFile.name}：文件与所选流水渠道不符，请核对账单格式。`);
           fileBytes.current.set(parsed.fileId!, bytes);
           fileOptions.current.set(parsed.fileId!, { password: password || undefined, currency: currency || undefined });
-          setRawText("");
-          setDocuments((current) => [...current, parsed]);
-          setStatement(parsed);
+          parsedFiles.push(parsed);
         } catch (cause) {
           if (cause instanceof PdfPasswordError) {
             setPendingPasswordFiles((current) => [
@@ -556,6 +575,11 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
             errors.push(cause instanceof Error ? cause.message : `${nextFile.name}：账单读取失败。`);
           }
         }
+      }
+      if(parsedFiles.length) {
+        setRawText("");
+        setDocuments(current=>[...current,...parsedFiles]);
+        setStatement(parsedFiles.at(-1)!);
       }
       setSourceAccount("");
       setPassword("");
@@ -660,7 +684,7 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
             .map(([method]) => [method, ""]),
         ),
       );
-      setStep(hasInvestments ? "assets" : "preview");
+      if (needAssets) setStep("assets"); else openReview();
       setMessage("");
     } catch {
       setError("账户映射保存失败，请重试。");
@@ -724,6 +748,20 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
     } finally {
       setBusy(false);
     }
+  }
+
+  async function repair(work:()=>Promise<void>) {
+    if (submitting.current) return;
+    submitting.current=true;
+    setBusy(true);setError("");setMessage("");
+    try {
+      await work();
+      await refresh();
+      setMessage("历史转账已修正并核对，请检查刷新后的导入计划。");
+    } catch (cause) {
+      await refresh();
+      setError(cause instanceof Error ? cause.message : "修正未完成，请核对最新账目。");
+    } finally {setBusy(false);submitting.current=false;}
   }
 
   async function cancelAssociation(paymentId: string) {
@@ -866,9 +904,9 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
     else setStep("upload");
   }
   function next() {
-    if (step === "upload") setStep("mapping");
+    if (step === "upload") { if(!canSkipMapping) setStep("mapping"); else if(needAssets) setStep("assets"); else openReview(); }
     else if (step === "mapping") void saveMappings();
-    else if (step === "assets") setStep("preview");
+    else if (step === "assets") openReview();
     else if (step === "preview") setStep("confirm");
     else if (step === "confirm") {
       // 有待确认或未导入记录时先给出一次汇总提示；全部就绪则直接导入。
@@ -933,7 +971,7 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                         : step === "mapping"
                           ? "保存映射并预览"
                           : step === "upload"
-                            ? "补齐映射"
+                            ? canSkipMapping ? (needAssets ? "识别资产" : "核对流水") : "补齐映射"
                             : "提交确认"
                     }
                     nextLoadingLabel={"正在核对并保存…"}
@@ -958,6 +996,10 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                   {message}
                 </AlertFeedback>
               )}
+              {unfinished.map(pair=><AlertFeedback key={pair.out} variant="warning" title="历史修正尚未完成配对">
+                已有转入和转出记录，无需重复导入。
+                <Button variant="outline" disabled={busy} onClick={()=>void repair(()=>finishRepair(ctx.api.activities,pair.out,pair.incoming))}>仅重试配对</Button>
+              </AlertFeedback>)}
               {step === "upload" && (
                 <div className="space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3">
@@ -1095,7 +1137,7 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                         <div className="flex flex-wrap items-center gap-2">
                           <Badge variant="secondary">{getStatementParser(doc.parserId).displayName}</Badge>
                           <span className="text-sm font-medium">{doc.fileName}</span>
-                          <span className="text-muted-foreground text-xs">{n(doc.rows.length)} 条明细</span>
+                          <span className="text-muted-foreground text-xs">{n(doc.rows.length)} 条明细 · {fileStats.get(doc.fileId)}</span>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
                           <Button
@@ -1476,6 +1518,15 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
               {(step === "preview" || step === "confirm") && (
                 <div className="space-y-4">
                   {renderIdentityConflicts()}
+                  {step==="preview" && <>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                      <span>支付关联 {new Set(preview.flatMap(e=>e.association ? [e.association.role==="bank"?e.association.peerSourceKey:sourceKey(e.row.source)]:[])).size} 组 · 投资资金 {preview.filter(e=>e.investmentLink?.role==="funding").length} 笔</span>
+                      <Button size="sm" variant="outline" disabled={busy} onClick={()=>setStep("mapping")}>修改账户映射</Button>
+                    </div>
+                    <MatchReview preview={preview} accounts={accounts} busy={busy} decisions={decisions}
+                      onDecide={changes=>setDecisions(current=>({...current,...changes}))}
+                      onRepair={repairs=>void repair(()=>executeRepairs(ctx.api.activities,repairs))}/>
+                  </>}
                   {recognizeInvestments && <StatementInvestmentFunding ctx={ctx} preview={preview} decisions={decisions}
                     accounts={accounts} activities={activities} busy={busy} onChange={changeDecision} mode="review" investmentMappings={investmentMappings} />}
                   <StatementAssociations
@@ -1800,7 +1851,7 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                   <Button
                     variant="outline"
                     onClick={() => {
-                      setStep("preview");
+                      openReview();
                       setMessage("");
                     }}
                   >

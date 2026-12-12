@@ -920,10 +920,10 @@ describe("shared statement wizard", () => {
     expect(storage.set).toHaveBeenCalledWith(MAPPING_V2_KEY, JSON.stringify({ [scoped(method)]: "card" }));
     await click("提交确认");
     await click("导入 1 笔");
-    await click("开始新导入");
-    await upload([csvRow({ method })]);
-    expect(container.textContent).toContain("已保存");
-    await click("保存映射并预览");
+    await click("导入其他文件");
+    await upload([csvRow({ method })],false);
+    await click("核对流水");
+    expect(container.textContent).toContain("修改账户映射");
     expect(saveMany).toHaveBeenCalledTimes(1);
     const skippedList = container.querySelector('[aria-label="未导入清单"]');
     expect(skippedList?.textContent).toContain("已导入（重复）");
@@ -1113,9 +1113,9 @@ describe("shared statement wizard", () => {
     expect(stored).toHaveLength(1);
     expect(container.textContent).toContain("已新增 1 笔");
     expect(container.querySelector('[aria-current="step"]')).toBeNull();
-    await click("开始新导入");
-    await upload();
-    await click("保存映射并预览");
+    await click("导入其他文件");
+    await upload([csvRow()],false);
+    await click("核对流水");
     const confirm = Array.from(container.querySelectorAll("button")).find((button) =>
       button.textContent?.includes("提交确认"),
     )!;
@@ -1142,7 +1142,7 @@ describe("shared statement wizard", () => {
     expect(await storage.get(MAPPING_V2_KEY)).toBe(JSON.stringify({ [scoped("账户余额")]: "cash" }));
     expect(await storage.get(MAPPING_KEY)).toBeNull();
     await act(async () => root.unmount()); root = createRoot(container);
-    await renderPage(ctx); await upload([csvRow({ id: "new-file" })]);
+    await renderPage(ctx); await upload([csvRow({ id: "new-file" })],false); await click("核对流水"); await click("修改账户映射");
     expect(container.textContent).toContain("已保存");
     await click("重置映射");
     expect(await storage.get(MAPPING_V2_KEY)).toBeNull();
