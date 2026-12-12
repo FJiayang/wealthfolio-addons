@@ -1,4 +1,5 @@
 import type { ActivityCreate, ActivityUpdate } from "@wealthfolio/addon-sdk";
+import { getStatementParser } from "../parsers";
 import { profiles } from "../parsers/profiles";
 import { compare, decimal } from "../parsers/decimal";
 import type { StatementSource } from "../parsers/types";
@@ -8,11 +9,12 @@ export interface Association {
   peerSourceKey: string;
   role: "payment" | "bank";
   originalAmount: string;
+  originalBankComment?: string;
 }
 interface ImportMetadata {
   version: 1;
   sources: StatementSource[];
-  booking: { component: string; kind?: string; amount: string; accountId: string; confirmed?: boolean };
+  booking: { component: string; kind?: string; amount: string; accountId: string; confirmed?: boolean; comment?: string };
   association?: Association;
   cancelledAssociations?: string[];
 }
@@ -25,25 +27,69 @@ interface Node {
   activity?: ExistingActivity;
   create?: ActivityCreate;
   entry?: PreviewRow;
+  comment?: string;
 }
 const paymentSystems = new Set(["alipay", "wechat", "jd", "mt"]);
+
+function paymentSemanticSegments(source: StatementSource): string[] {
+  const categoryLabel = getStatementParser(source.system).categoryLabel;
+  return [
+    source.merchant.trim(),
+    source.description.trim(),
+    source.category.trim() && categoryLabel ? `${categoryLabel}：${source.category.trim()}` : "",
+  ].filter(Boolean);
+}
+
+export function enrichBankComment(bankComment: string, paymentSource: StatementSource): string {
+  const existing = bankComment.split(" · ").map((part) => part.trim()).filter(Boolean);
+  const existingSet = new Set(existing);
+  const additions = paymentSemanticSegments(paymentSource).filter((part) => !existingSet.has(part));
+  return [...additions, ...existing].join(" · ");
+}
+
+function bankCommentUntouched(activity: ExistingActivity, source: StatementSource, value: ImportMetadata): boolean {
+  const current = (activity.notes ?? activity.comment ?? "").trim();
+  if (!current) return true;
+  if (value.booking.comment !== undefined) return current === value.booking.comment.trim();
+  return Boolean(source.recordId && current.includes(source.recordId));
+}
 
 function metadata(activity: Pick<ExistingActivity, "metadata">): ImportMetadata {
   const value = activity.metadata?.[METADATA_KEY] as ImportMetadata;
   const association = value?.association;
-  if (association !== undefined && (!association || typeof association.peerSourceKey !== "string" || !["payment", "bank"].includes(association.role) || typeof association.originalAmount !== "string" || compare(association.originalAmount, "0") <= 0))
+  if (
+    association !== undefined &&
+    (!association ||
+      typeof association.peerSourceKey !== "string" ||
+      !["payment", "bank"].includes(association.role) ||
+      typeof association.originalAmount !== "string" ||
+      compare(association.originalAmount, "0") <= 0 ||
+      (association.originalBankComment !== undefined && typeof association.originalBankComment !== "string"))
+  )
     throw new Error("已有账目的关联信息不完整，请核对后再导入。");
   if (value?.cancelledAssociations !== undefined && (!Array.isArray(value.cancelledAssociations) || value.cancelledAssociations.some((key) => typeof key !== "string")))
     throw new Error("已有账目的取消关联信息不完整，请核对后再导入。");
   return value;
 }
 
-function update(activity: ExistingActivity, value: ImportMetadata, amount = String(activity.amount)): ActivityUpdate {
+function update(
+  activity: ExistingActivity,
+  value: ImportMetadata,
+  amount = String(activity.amount),
+  comment?: string,
+): ActivityUpdate {
   if (!activity.accountId || !activity.activityType || !activityDate(activity) || !activity.currency)
     throw new Error("已有账目缺少更新所需的账户、日期或币种，请刷新核对。");
-  return { id: activity.id, accountId: activity.accountId, activityType: activity.activityType,
-    activityDate: activityDate(activity), currency: activity.currency, amount,
-    metadata: { [METADATA_KEY]: value } };
+  return {
+    id: activity.id,
+    accountId: activity.accountId,
+    activityType: activity.activityType,
+    activityDate: activityDate(activity),
+    currency: activity.currency,
+    amount,
+    ...(comment !== undefined ? { comment } : {}),
+    metadata: { [METADATA_KEY]: value },
+  };
 }
 
 function unchanged(activity: ExistingActivity, source: StatementSource, value: ImportMetadata) {
@@ -115,15 +161,26 @@ export function applyAssociations(preview: PreviewRow[], activities: ExistingAct
   const write = (node: Node) => {
     if (node.create) {
       node.create.amount = node.metadata.booking.amount;
+      if (node.comment !== undefined) node.create.comment = node.comment;
       node.create.metadata = { [METADATA_KEY]: node.metadata };
       node.entry!.amount = node.metadata.booking.amount;
-    } else if (node.activity) updates.set(node.activity.id, update(node.activity, node.metadata, node.metadata.booking.amount));
+    } else if (node.activity) {
+      updates.set(node.activity.id, update(node.activity, node.metadata, node.metadata.booking.amount, node.comment));
+    }
   };
   const cancel = (node: Node, peerKey: string) => {
     if (node.metadata.cancelledAssociations?.includes(peerKey) && node.metadata.association?.peerSourceKey !== peerKey) return;
     node.metadata.cancelledAssociations = [...new Set([...(node.metadata.cancelledAssociations ?? []), peerKey])];
     if (node.metadata.association?.peerSourceKey === peerKey) {
       node.metadata.booking.amount = node.metadata.association.originalAmount;
+      if (
+        node.metadata.association.role === "bank" &&
+        node.metadata.association.originalBankComment !== undefined &&
+        (!node.activity || bankCommentUntouched(node.activity, node.source, node.metadata))
+      ) {
+        node.comment = node.metadata.association.originalBankComment;
+        node.metadata.booking.comment = node.comment;
+      }
       delete node.metadata.association;
     }
     write(node);
@@ -168,16 +225,37 @@ export function applyAssociations(preview: PreviewRow[], activities: ExistingAct
       continue;
     }
     payment.metadata.association = { peerSourceKey: bank.key, role: "payment", originalAmount: payment.amount };
-    bank.metadata.association = { peerSourceKey: payment.key, role: "bank", originalAmount: bank.amount };
+    const bankOriginalComment = bank.create
+      ? (bank.create.comment ?? "")
+      : (bank.activity?.notes ?? bank.activity?.comment ?? "");
+    const shouldEnrichBank = bank.create
+      ? true
+      : Boolean(bank.activity && bankCommentUntouched(bank.activity, bank.source, bank.metadata));
+    bank.metadata.association = {
+      peerSourceKey: payment.key,
+      role: "bank",
+      originalAmount: bank.amount,
+      ...(shouldEnrichBank ? { originalBankComment: bankOriginalComment } : {}),
+    };
+    if (shouldEnrichBank) {
+      const enriched = enrichBankComment(bankOriginalComment, payment.source);
+      if (enriched !== bankOriginalComment) {
+        bank.comment = enriched;
+        bank.metadata.booking.comment = enriched;
+      }
+    }
     payment.metadata.booking.amount = "0.00";
     write(payment); write(bank);
   }
   for (const node of nodes.values()) decorate(node);
   if (updates.size) {
-    preview[0].updates = [...updates.values()];
-    if (!preview.some((entry) => entry.status === "ready") && preview[0].status === "duplicate") {
-      preview[0].status = "ready";
-      preview[0].reason = "更新已保存流水的关联关系";
+    const host = preview.find((entry) => entry.status === "ready") ??
+      preview.find((entry) => entry.status === "duplicate") ??
+      preview[0];
+    host.updates = [...updates.values()];
+    if (!preview.some((entry) => entry.status === "ready") && host.status === "duplicate") {
+      host.status = "ready";
+      host.reason = "更新已保存流水的关联关系";
     }
   }
   return preview;
@@ -215,8 +293,17 @@ export function cancelSavedAssociation(activities: ExistingActivity[], paymentId
     const amount = association.role === "payment" && unchanged(activity, readSources(activity)[0], next) && compare(String(activity.amount), "0") === 0
       ? association.originalAmount : decimal(String(activity.amount));
     next.booking.amount = amount;
+    let comment: string | undefined;
+    if (
+      association.role === "bank" &&
+      association.originalBankComment !== undefined &&
+      bankCommentUntouched(activity, readSources(activity)[0], next)
+    ) {
+      comment = association.originalBankComment;
+      next.booking.comment = comment;
+    }
     next.cancelledAssociations = [...new Set([...(next.cancelledAssociations ?? []), association.peerSourceKey])];
     delete next.association;
-    return update(activity, next, amount);
+    return update(activity, next, amount, comment);
   });
 }

@@ -174,4 +174,57 @@ describe("银行与三方消费自动关联", () => {
     expect((await mock.submit(next, mappings(next), {}, result.preview)).outcome).toBe("empty");
     expect(mock.saveMany).toHaveBeenCalledTimes(2);
   });
+
+  it("策略A：关联时把三方商户与分类备注回填到银行活动，取消关联后恢复原备注，且首行跳过时不丢更新", async () => {
+    const alipayRow = row("alipay", "ali-enrich");
+    alipayRow.source.merchant = "虚构咖啡店";
+    alipayRow.source.description = "美式咖啡";
+    alipayRow.source.category = "餐饮美食";
+    const bankRow = row("cmb", "cmb-enrich");
+    bankRow.source.merchant = "财付通";
+    bankRow.source.description = "快捷支付";
+    bankRow.source.category = "";
+
+    // 1. 同批导入：新建银行记录自动携带三方商户与分类标签（可直接命中宿主分类规则）
+    const sameBatch = preview([alipayRow, bankRow]);
+    expect(sameBatch[0].create?.amount).toBe("0.00");
+    expect(sameBatch[1].create?.amount).toBe("10.00");
+    expect(sameBatch[1].create?.comment).toContain("虚构咖啡店");
+    expect(sameBatch[1].create?.comment).toContain("美式咖啡");
+    expect(sameBatch[1].create?.comment).toContain("支付宝分类：餐饮美食");
+    expect(sameBatch[1].create?.comment).toContain("财付通");
+
+    // 2. 先导银行、再导支付宝（且第 0 行为关闭跳过行）：updates 不被丢弃，且触发 spending.rerunRules(false)
+    const bankOnly = preview([bankRow])[0];
+    const savedBank = activity(bankOnly.create!, "bank-existing");
+    const rerunRules = vi.fn(async () => 1);
+    const mock = host([savedBank]);
+    const apiWithSpending = { ...mock.api, spending: { isEnabled: async () => true, rerunRules } };
+    const closedRow = row("alipay", "ali-closed");
+    closedRow.excluded = true;
+    closedRow.parseStatus = "hardSkip";
+    const secondBatch = [closedRow, alipayRow];
+    const reviewed = preview(secondBatch, mock.stored);
+    expect(reviewed[0].status).toBe("excluded");
+    expect(reviewed[1].status).toBe("ready");
+    const submitResult = await createSubmitter(apiWithSpending)(
+      secondBatch,
+      mappings(secondBatch),
+      {},
+      reviewed,
+    );
+    expect(submitResult).toMatchObject({ outcome: "success", created: 1, updated: 1, categorized: 1 });
+    expect(rerunRules).toHaveBeenCalledWith(false);
+    const bankUpdate = mock.saveMany.mock.calls[0][0].updates![0];
+    expect(bankUpdate.comment).toContain("支付宝分类：餐饮美食");
+    expect(bankUpdate.comment).toContain("虚构咖啡店");
+
+    // 3. 取消关联时恢复原银行备注
+    const storedBank = mock.stored.find((item) => item.id === "bank-existing")!;
+    storedBank.notes = bankUpdate.comment!;
+    const cancelUpdates = cancelSavedAssociation(mock.stored, mock.stored.find((item) => item.id !== "bank-existing")!.id);
+    const bankCancel = cancelUpdates.find((item) => item.id === "bank-existing")!;
+    expect(bankCancel.comment).not.toContain("支付宝分类：餐饮美食");
+    expect(bankCancel.comment).toContain("财付通");
+  });
 });

@@ -13,7 +13,7 @@ import { getStatementParser } from "../parsers";
 import { decimal, compare } from "../parsers/decimal";
 import { applyRules, type ImportRule } from "./rules";
 import { resolveAccount, type Mappings } from "./account-matching";
-import { classifyWalletSource, walletSkipReason } from "./wallet";
+import { classifyWalletSource, findTrackedWalletAccount, walletSkipReason } from "./wallet";
 import type { SkippedReason } from "./buckets";
 export type { Mappings } from "./account-matching";
 
@@ -89,7 +89,7 @@ export function sourceKey(
   source: Pick<StatementSource, "system" | "recordId" | "sourceAccount">,
 ): string {
   return JSON.stringify(
-    source.sourceAccount && (!["alipay", "wechat", "jd", "mt", "ant-fund"].includes(source.system) ||
+    source.sourceAccount && (!["alipay", "wechat", "jd", "mt", "ant-fund", "tiantian-fund"].includes(source.system) ||
       source.recordId.startsWith("composite:") || source.recordId.startsWith("composite-occ:"))
       ? [source.system, source.sourceAccount, source.recordId]
       : [source.system, source.recordId],
@@ -145,9 +145,15 @@ export function sourcesConflict(left: StatementSource, right: StatementSource): 
   );
 }
 
+const parsedSourcesCache = new WeakMap<object, StatementSource[]>();
+
 export function readSources(activity: ExistingActivity): StatementSource[] {
   const metadata = activity.metadata?.[METADATA_KEY];
   if (metadata === undefined) return [];
+  if (metadata && typeof metadata === "object") {
+    const cached = parsedSourcesCache.get(metadata);
+    if (cached) return cached;
+  }
   if (
     !metadata ||
     typeof metadata !== "object" ||
@@ -214,7 +220,35 @@ export function readSources(activity: ExistingActivity): StatementSource[] {
     }
     sources.push(source as StatementSource);
   }
+  parsedSourcesCache.set(metadata as object, sources);
   return sources;
+}
+
+function baseCompositeKey(source: StatementSource): string {
+  return source.compositeIdentity
+    ? JSON.stringify([source.system, source.sourceAccount ?? "", source.compositeBaseId ?? source.recordId])
+    : "";
+}
+
+function indexHistoricalActivities(activities: ExistingActivity[]) {
+  const existing = new Map<string, { id: string; source: StatementSource; component: string; activity: ExistingActivity }[]>();
+  const historicalGroups = new Map<string, Map<string, StatementSource>>();
+  for (const activity of activities) {
+    for (const source of readSources(activity)) {
+      const key = sourceKey(source);
+      const metadata = activity.metadata?.[METADATA_KEY] as { booking?: { component?: string } };
+      const component = metadata.booking?.component ?? "main";
+      if (!["main", "fee", "counterpart"].includes(component) && !/^trade:(BUY|SELL|DIVIDEND):\d{6}$/.test(component))
+        throw new Error("已有账目的导入组成部分不兼容。");
+      existing.set(key, [...(existing.get(key) ?? []), { id: activity.id, source, component, activity }]);
+      if (source.compositeIdentity && ["main", "counterpart"].includes(component)) {
+        const group = historicalGroups.get(baseCompositeKey(source)) ?? new Map<string, StatementSource>();
+        group.set(key, source);
+        historicalGroups.set(baseCompositeKey(source), group);
+      }
+    }
+  }
+  return { existing, historicalGroups };
 }
 
 export function buildPreview(
@@ -227,7 +261,7 @@ export function buildPreview(
   options: ImportOptions = {},
 ): PreviewRow[] {
   rows = rows.map((row) => {
-    // 钱包白名单优先于投资关键词：朝朝宝、余额宝划转默认不入账，余额宝收益记为收入。
+    // 钱包类资金：收益发放记为收入；划转若用户已单独建账户跟踪（如余额宝/招商银行理财/零钱通）则保留为转账/投资资金，否则默认不入账。
     const wallet = classifyWalletSource(row.source);
     if (wallet && !row.error && row.parseStatus !== "fatal") {
       if (wallet.class === "income")
@@ -235,10 +269,33 @@ export function buildPreview(
           defaultExcluded: false, unsupportedReason: undefined,
           parseStatus: row.parseStatus === "hardSkip" ? row.parseStatus : "ok" as const,
           skipReason: walletSkipReason(wallet) };
-      return { ...row, walletRule: wallet.rule, investmentCandidate: false, transfer: false,
-        defaultExcluded: true, unsupportedReason: undefined,
-        parseStatus: row.parseStatus === "hardSkip" ? row.parseStatus : "softSkip" as const,
-        skipReason: walletSkipReason(wallet) };
+      const trackedWallet = findTrackedWalletAccount(wallet.kind, accounts);
+      if (!trackedWallet) {
+        return { ...row, walletRule: wallet.rule, investmentCandidate: false, transfer: false,
+          defaultExcluded: true, unsupportedReason: undefined,
+          parseStatus: row.parseStatus === "hardSkip" ? row.parseStatus : "softSkip" as const,
+          skipReason: walletSkipReason(wallet) };
+      }
+      if (wallet.kind === "zhaozhaobao" && trackedWallet.accountType === "SECURITIES" && options.recognizeInvestments) {
+        const treatment = investmentTreatment(row, decisions[rowKey(row)] ?? {}) ?? "transfer";
+        return { ...row, walletRule: wallet.rule, investmentCandidate: true,
+          defaultExcluded: false, unsupportedReason: undefined,
+          parseStatus: row.parseStatus === "hardSkip" ? row.parseStatus : "ok" as const,
+          transfer: treatment === "transfer",
+          kind: treatment === "transfer" ? investmentCashKind(row) : treatment };
+      }
+      const desc = `${row.source.txType ?? ""} ${row.source.description}`;
+      const walletKind = row.kind === "transferIn" || row.kind === "transferOut"
+        ? row.kind
+        : /转出/.test(desc) && !/转入/.test(desc)
+          ? "transferIn"
+          : /转入/.test(desc)
+            ? "transferOut"
+            : investmentCashKind(row);
+      return { ...row, walletRule: wallet.rule, investmentCandidate: false, transfer: true,
+        kind: walletKind, defaultExcluded: false, unsupportedReason: undefined,
+        parseStatus: row.parseStatus === "hardSkip" ? row.parseStatus : "ok" as const,
+        reviewReason: row.reviewReason || `检测到独立账户“${trackedWallet.name}”，请确认转账方向与实际账户` };
     }
     // 投资关键词只打标签；开关关闭时按普通收支处理，不再排除整行。
     if (!options.recognizeInvestments || !isInvestmentCash(row) || row.error || row.excluded || row.parseStatus === "fatal" || row.parseStatus === "hardSkip") return row;
@@ -251,25 +308,8 @@ export function buildPreview(
       kind: treatment === "transfer" ? investmentCashKind(row) : treatment ?? undefined };
   });
   const accountsById = new Map(accounts.map((account) => [account.id, account]));
-  const existing = new Map<string, { id: string; source: StatementSource; component: string; activity: ExistingActivity }[]>();
-  const historicalGroups = new Map<string, Map<string, StatementSource>>();
-  const baseKey = (source: StatementSource) => source.compositeIdentity
-    ? JSON.stringify([source.system, source.sourceAccount ?? "", source.compositeBaseId ?? source.recordId]) : "";
-  for (const activity of activities) {
-    for (const source of readSources(activity)) {
-      const key = sourceKey(source);
-      const metadata = activity.metadata?.[METADATA_KEY] as { booking?: { component?: string } };
-      const component = metadata.booking?.component ?? "main";
-      if (!["main", "fee", "counterpart"].includes(component) && !/^trade:(BUY|SELL|DIVIDEND):\d{6}$/.test(component))
-        throw new Error("已有账目的导入组成部分不兼容。");
-      existing.set(key, [...(existing.get(key) ?? []), { id: activity.id, source, component, activity }]);
-      if (source.compositeIdentity && ["main", "counterpart"].includes(component)) {
-        const group = historicalGroups.get(baseKey(source)) ?? new Map<string, StatementSource>();
-        group.set(key, source);
-        historicalGroups.set(baseKey(source), group);
-      }
-    }
-  }
+  const { existing, historicalGroups } = indexHistoricalActivities(activities);
+  const baseKey = baseCompositeKey;
   // A previously resolved one-row excerpt must keep the occurrence identity on
   // re-import, even though that excerpt does not itself contain a collision.
   rows = rows.map((row) => {
@@ -433,6 +473,17 @@ export function buildPreview(
       return result("review", "请确认转账方向及实际账户，不得作为普通收支导入");
     if (hasSourceFee && (!decision.feeConfirmed || !accountsById.has(decision.feeAccountId ?? "")))
       return result("review", "请确认主流水金额、手续费金额及实际扣费账户");
+    const comment = [
+      source.merchant,
+      source.description,
+      source.remark,
+      source.category.trim() && getStatementParser(source.system).categoryLabel
+        ? `${getStatementParser(source.system).categoryLabel}：${source.category.trim()}`
+        : "",
+      `${getStatementParser(source.system).recordIdLabel}：${source.recordId}`,
+    ]
+      .filter(Boolean)
+      .join(" · ");
     const create: ActivityCreate = {
       accountId,
       activityType: entryActivityTypes[kind],
@@ -441,17 +492,7 @@ export function buildPreview(
       amount,
       currency: source.currency,
       status: "POSTED",
-      comment: [
-        source.merchant,
-        source.description,
-        source.remark,
-        source.category.trim() && getStatementParser(source.system).categoryLabel
-          ? `${getStatementParser(source.system).categoryLabel}：${source.category.trim()}`
-          : "",
-        `${getStatementParser(source.system).recordIdLabel}：${source.recordId}`,
-      ]
-        .filter(Boolean)
-        .join(" · "),
+      comment,
       metadata: {
         [METADATA_KEY]: {
           version: 1,
@@ -462,6 +503,7 @@ export function buildPreview(
             accountId,
             component: "main",
             confirmed: Boolean(decision.confirmed),
+            comment,
           },
         },
       },
@@ -502,8 +544,17 @@ export function buildPreview(
   if (options.recognizeInvestments || preview.some((entry) => entry.row.source.investment)) {
     for (const entry of preview)
       if (entry.row.investmentCandidate && investmentTreatment(entry.row, decisions[rowKey(entry.row)] ?? {}) === "transfer")
-        addFundingCounterpart(entry, decisions[rowKey(entry.row)] ?? {}, accounts,
-          entry.row.source.compositeBaseId ? (existing.get(sourceKey(entry.row.source)) ?? []).filter((match) => ["main", "counterpart"].includes(match.component)).map((match) => match.activity) : []);
+        addFundingCounterpart(
+          entry,
+          decisions[rowKey(entry.row)] ?? {},
+          accounts,
+          entry.row.source.compositeBaseId
+            ? (existing.get(sourceKey(entry.row.source)) ?? [])
+                .filter((match) => ["main", "counterpart"].includes(match.component))
+                .map((match) => match.activity)
+            : [],
+          options.investmentMappings,
+        );
     return applyInvestmentLinks(applyAssociations(preview, activities, decisions), activities, decisions);
   }
   return applyAssociations(preview, activities, decisions);

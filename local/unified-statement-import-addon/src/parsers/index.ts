@@ -1,12 +1,13 @@
 import { alipayParser } from "./alipay";
 import { antFundParser, parseAntFundPdf } from "./ant-fund";
+import { tiantianFundParser, isTiantianFundPdfText, parseTiantianFundPages, parseTiantianFundPdf } from "./tiantian-fund";
 import { readTables } from "./reader";
 import { channelParsers, profiles } from "./profiles";
 import { add, cleanAmount, compare } from "./decimal";
 import { decodeStatement, parseCsv } from "./csv";
 import type { StatementParser, StatementDocument } from "./types";
 
-export const statementParsers: readonly StatementParser[] = [alipayParser, antFundParser, ...channelParsers];
+export const statementParsers: readonly StatementParser[] = [alipayParser, antFundParser, tiantianFundParser, ...channelParsers];
 
 export function getStatementParser(id: string): StatementParser {
   const parser = statementParsers.find((candidate) => candidate.id === id);
@@ -43,18 +44,30 @@ export async function parseStatement(
   options: ParseOptions = {},
 ): Promise<StatementDocument> {
   const isPdf = new TextDecoder().decode(bytes.slice(0, 5)) === "%PDF-";
+  const fileId = options.fileId ?? crypto.randomUUID();
   if (isPdf && options.channel === "ant-fund")
-    return parseAntFundPdf(bytes, fileName, { ...options, fileId: options.fileId ?? crypto.randomUUID() });
-  const rawPreview = isPdf
-    ? await (await import("./pdf")).readPdfTables(bytes, options)
-    : readTables(bytes, (cells) => statementParsers.some((parser) => parser.matches(cells)));
+    return parseAntFundPdf(bytes, fileName, { ...options, fileId });
+  if (isPdf && options.channel === "tiantian-fund")
+    return parseTiantianFundPdf(bytes, fileName, { ...options, fileId });
+  let rawPreview;
+  if (isPdf) {
+    const pdf = await import("./pdf");
+    const pages = await pdf.readPdfPages(bytes, options);
+    const fullText = pages.flatMap((page) => page.words.map((word) => word.text)).join(" ");
+    if (!options.channel && isTiantianFundPdfText(fullText))
+      return parseTiantianFundPages(pages, fileName, fileId);
+    if (!options.channel && /蚂蚁[（(]杭州[）)]基金销售有限公司/.test(fullText.replace(/\s/g, "")))
+      return parseAntFundPdf(bytes, fileName, { ...options, fileId });
+    rawPreview = pdf.extractPdfTables(pages, options.channel);
+  } else {
+    rawPreview = readTables(bytes, (cells) => statementParsers.some((parser) => parser.matches(cells)));
+  }
   if (options.channel === "td") {
     for (const sheet of rawPreview) {
       if (!sheet.records.some(({ cells }) => getStatementParser("td").matches(cells)))
         sheet.records.unshift({ lineNumber: 0, cells: ["Date", "Transaction Description", "Withdrawals", "Deposits", "Balance"] });
     }
   }
-  const fileId = options.fileId ?? crypto.randomUUID();
   const rows: StatementDocument["rows"] = [];
   const channels = new Set<string>();
   const warnings: string[] = [];

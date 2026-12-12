@@ -1,4 +1,5 @@
 import type { Activity, InternalTransferPairResponse } from "@wealthfolio/addon-sdk";
+import { compare } from "../parsers/decimal";
 import { activityDate, readSources, sourceKey, type ExistingActivity } from "./ledger";
 
 export interface TransferHost {
@@ -85,7 +86,7 @@ export function transferCandidates(entries: ReturnType<typeof transferEntries>, 
       a.relatedId === b.relatedId
     )
       return true;
-    return (
+    if (
       a.system === "cib" &&
       b.system === "cib" &&
       a.sourceAccount &&
@@ -94,6 +95,26 @@ export function transferCandidates(entries: ReturnType<typeof transferEntries>, 
       /^(购汇|结汇)$/.test(a.txType ?? "") &&
       a.currency !== b.currency &&
       Math.abs(new Date(a.date).getTime() - new Date(b.date).getTime()) <= 180000
-    );
+    )
+      return true;
+    // 通用跨账户转账候选：不同账户、同币种、同金额，精确时间在 5 分钟内或日期型在 1 天内。
+    if (
+      outgoing.accountId &&
+      incoming.accountId &&
+      outgoing.accountId !== incoming.accountId &&
+      a.currency === b.currency
+    ) {
+      try {
+        if (compare(String(outgoing.amount), String(incoming.amount)) !== 0) return false;
+      } catch {
+        return false;
+      }
+      const diffMs = Math.abs(new Date(a.date).getTime() - new Date(b.date).getTime());
+      if (a.datePrecision === "date" || b.datePrecision === "date") {
+        return diffMs <= 86_400_000;
+      }
+      return diffMs <= 300_000;
+    }
+    return false;
   });
 }

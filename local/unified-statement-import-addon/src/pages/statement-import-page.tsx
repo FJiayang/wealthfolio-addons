@@ -29,9 +29,14 @@ import {
   SelectTrigger,
   SelectValue,
   Switch,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
   useNumberFormatting,
 } from "@wealthfolio/ui";
 import { getStatementParser, parseStatement, statementParsers } from "../parsers";
+import { PdfPasswordError } from "../parsers/pdf";
 import type { EntryKind, StatementDocument } from "../parsers/types";
 import { mappingKey, resolveAccount } from "../import/account-matching";
 import {
@@ -45,11 +50,10 @@ import {
   type ExistingActivity,
   type Mappings,
   type PreviewRow,
-  type PreviewStatus,
   type RowDecision,
 } from "../import/ledger";
 import { createSubmitter } from "../import/session";
-import { labels, kinds, statusAppearance } from "./statement-presentation";
+import { labels, kinds } from "./statement-presentation";
 import { StatementMappingDetails } from "./statement-mapping-details";
 import { StatementFilePreview } from "./statement-file-preview";
 import { StatementFeeConfirmation } from "./statement-fee-confirmation";
@@ -63,8 +67,13 @@ import { WizardStepIndicator } from "../components/step-indicator";
 import { StepNavigation } from "../components/step-navigation";
 import { StatementAssociations } from "./statement-associations";
 import { cancelSavedAssociation } from "../import/associations";
-import { investmentTreatment } from "../import/investments";
-import { bucketCounts, type SkippedReason } from "../import/buckets";
+import {
+  INVESTMENT_MAPPING_KEY,
+  investmentMappingKey,
+  investmentTreatment,
+  resolveInvestmentAccountId,
+} from "../import/investments";
+import { bucketCounts, bucketLabels, bucketOf, type SkippedReason, type UserBucket } from "../import/buckets";
 import { StatementSkippedGroups, restoreSkippedEntries } from "./statement-skipped-groups";
 import {
   AlertDialog,
@@ -141,10 +150,14 @@ function Choice({
 export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
   const { formatDecimal } = useNumberFormatting();
   const n = (value: number) => formatDecimal(value, { maximumFractionDigits: 0 });
+  const [activeTab, setActiveTab] = useState<"import" | "reconcile" | "rules">("import");
   const [format, setFormat] = useState("");
   const [variantId, setVariantId] = useState("");
   const [, setRawText] = useState("");
   const [documents, setDocuments] = useState<StatementDocument[]>([]);
+  const [pendingPasswordFiles, setPendingPasswordFiles] = useState<
+    { id: string; file: File; bytes: Uint8Array; channel?: string; variantId?: string; currency?: string; sourceAccount?: string; password: string; error: string }[]
+  >([]);
   const [rules, setRules] = useState<ImportRule[]>([]);
   const [selectedSheets, setSelectedSheets] = useState<Record<string, string[]>>({});
   const [sourceAccount, setSourceAccount] = useState("");
@@ -157,6 +170,8 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
   const [typeFilter, setTypeFilter] = useState("");
   const [accountFilter, setAccountFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
+  const [bucketFilter, setBucketFilter] = useState<"" | UserBucket>("");
+  const [searchQuery, setSearchQuery] = useState("");
   const [selectedMethods, setSelectedMethods] = useState<string[]>([]);
   const [selectedMappingRows, setSelectedMappingRows] = useState<string[]>([]);
   const [file, setFile] = useState<File | null>(null);
@@ -169,6 +184,7 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [activities, setActivities] = useState<ExistingActivity[]>([]);
   const [statement, setStatement] = useState<StatementDocument | null>(null);
+  const [showFilePreview, setShowFilePreview] = useState(false);
   const rows = useMemo(
     () =>
       documents.flatMap((doc) =>
@@ -182,6 +198,7 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
   );
   const parser = statement ? getStatementParser(statement.parserId) : undefined;
   const [mappings, setMappings] = useState<Mappings>({});
+  const [investmentMappings, setInvestmentMappings] = useState<Mappings>({});
   const [mappingChoices, setMappingChoices] = useState<Mappings>({});
   const effectiveMappings = useMemo(
     () => ({ ...mappings, ...mappingChoices }),
@@ -191,7 +208,10 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
   // 开关只决定银行流水是否识别为投资资金；基金文件始终按投资处理。
   // 识别发生在 buildPreview，与解析解耦，因此添加文件后仍可随时切换。
   const [recognizeInvestments, setRecognizeInvestments] = useState(false);
-  const importOptions = useMemo(() => ({ recognizeInvestments }), [recognizeInvestments]);
+  const importOptions = useMemo(
+    () => ({ recognizeInvestments, investmentMappings }),
+    [recognizeInvestments, investmentMappings],
+  );
   // 识别资产步骤只在存在基金明细时出现；银行疑似投资行在映射步处理。
   const hasInvestments = rows.some((row) => row.source.investment);
   const [step, setStep] = useState<ImportStep>("upload");
@@ -210,8 +230,9 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
       ctx.api.storage.get(MAPPING_KEY),
       ctx.api.storage.get(MAPPING_V2_KEY),
       ctx.api.storage.get(RULES_KEY),
+      ctx.api.storage.get(INVESTMENT_MAPPING_KEY),
     ])
-      .then(([allAccounts, allActivities, saved, savedV2, savedRules]) => {
+      .then(([allAccounts, allActivities, saved, savedV2, savedRules, savedInvestmentMappings]) => {
         if (!active) return;
         setAccounts(allAccounts);
         setActivities(allActivities);
@@ -220,6 +241,7 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
             ...restoreMappings(saved, allAccounts),
             ...restoreMappings(savedV2, allAccounts),
           });
+          setInvestmentMappings(restoreMappings(savedInvestmentMappings, allAccounts));
           setRules(restoreRules(savedRules));
         } catch {
           setError("已保存的账户映射无法读取，请重置映射后重新选择。");
@@ -333,7 +355,8 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
       if (!accounts.some((account) => account.id === entry.accountId)) missing.push("资金账户");
       if (treatment === "transfer") {
         if (!["transferIn", "transferOut"].includes(entry.kind ?? "")) missing.push("资金方向");
-        const account = accounts.find((item) => item.id === decision.investmentAccountId);
+        const resolvedId = resolveInvestmentAccountId(entry.row.source, decision, accounts, investmentMappings, entry.accountId);
+        const account = accounts.find((item) => item.id === resolvedId);
         if (!account || account.accountType !== "SECURITIES" || account.trackingMode !== "TRANSACTIONS" ||
           account.currency !== entry.row.source.currency || account.id === entry.accountId) missing.push("投资账户");
       }
@@ -484,41 +507,103 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
     </ImportMappingGroup>
   );
 
-  async function upload(file: File) {
-    setFile(file);
+  async function uploadFiles(files: File[]) {
+    if (!files.length) return;
+    setFile(files[files.length - 1]);
     setBusy(true);
     setError("");
     setMessage("");
+    const errors: string[] = [];
     try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const parsed = await parseStatement(bytes, file.name, {
-        channel: format || undefined,
-        variantId: variantId || undefined,
-        sourceAccount,
-        password: password || undefined,
-        currency: currency || undefined,
-        assets: ctx.assets,
-        fileId: String(++uploadSequence.current),
-      });
-      fileBytes.current.set(parsed.fileId!, bytes);
-      fileOptions.current.set(parsed.fileId!, { password: password || undefined, currency: currency || undefined });
-      if (parsed.parserId !== format) throw new Error("文件与所选流水渠道不符，请核对账单格式。");
-      setRawText("");
-      setDocuments((current) => [...current, parsed]);
+      for (const nextFile of files) {
+        const bytes = new Uint8Array(await nextFile.arrayBuffer());
+        const fileId = String(++uploadSequence.current);
+        try {
+          const parsed = await parseStatement(bytes, nextFile.name, {
+            channel: format || undefined,
+            variantId: variantId || undefined,
+            sourceAccount,
+            password: password || undefined,
+            currency: currency || undefined,
+            assets: ctx.assets,
+            fileId,
+          });
+          if (format && parsed.parserId !== format)
+            throw new Error(`${nextFile.name}：文件与所选流水渠道不符，请核对账单格式。`);
+          fileBytes.current.set(parsed.fileId!, bytes);
+          fileOptions.current.set(parsed.fileId!, { password: password || undefined, currency: currency || undefined });
+          setRawText("");
+          setDocuments((current) => [...current, parsed]);
+          setStatement(parsed);
+        } catch (cause) {
+          if (cause instanceof PdfPasswordError) {
+            setPendingPasswordFiles((current) => [
+              ...current.filter((item) => item.file.name !== nextFile.name),
+              {
+                id: fileId,
+                file: nextFile,
+                bytes,
+                channel: format || undefined,
+                variantId: variantId || undefined,
+                currency: currency || undefined,
+                sourceAccount: sourceAccount || undefined,
+                password: "",
+                error: cause.message,
+              },
+            ]);
+          } else {
+            errors.push(cause instanceof Error ? cause.message : `${nextFile.name}：账单读取失败。`);
+          }
+        }
+      }
       setSourceAccount("");
       setPassword("");
       setCurrency("");
-      setStatement(parsed);
-      setMappingChoices((current) => current);
-      setDecisions((current) => current);
       setSelectedMethods([]);
       setSelectedMappingRows([]);
       setStep("upload");
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "账单读取失败。");
+      if (errors.length) setError(errors.join("；"));
     } finally {
       setBusy(false);
     }
+  }
+
+  async function unlockPendingPdf(pendingId: string) {
+    const item = pendingPasswordFiles.find((entry) => entry.id === pendingId);
+    if (!item || !item.password) return;
+    setBusy(true);
+    setError("");
+    try {
+      const parsed = await parseStatement(item.bytes, item.file.name, {
+        channel: item.channel,
+        variantId: item.variantId,
+        sourceAccount: item.sourceAccount || sourceAccount || undefined,
+        password: item.password,
+        currency: item.currency || currency || undefined,
+        assets: ctx.assets,
+        fileId: item.id,
+      });
+      if (item.channel && parsed.parserId !== item.channel)
+        throw new Error("文件与所选流水渠道不符，请核对账单格式。");
+      fileBytes.current.set(parsed.fileId!, item.bytes);
+      fileOptions.current.set(parsed.fileId!, { password: item.password, currency: item.currency });
+      setDocuments((current) => [...current, parsed]);
+      setStatement(parsed);
+      setPendingPasswordFiles((current) => current.filter((entry) => entry.id !== pendingId));
+      setMessage(`已解锁并解析 ${item.file.name}（${getStatementParser(parsed.parserId).displayName}）`);
+    } catch (cause) {
+      const msg = cause instanceof Error ? cause.message : "PDF 解锁失败，请核对密码。";
+      setPendingPasswordFiles((current) =>
+        current.map((entry) => (entry.id === pendingId ? { ...entry, error: msg } : entry)),
+      );
+      setError(msg);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function upload(nextFile: File) {
+    await uploadFiles([nextFile]);
   }
 
   async function saveMappings() {
@@ -543,15 +628,29 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
         if (resolution.accountId) nextMappings[method] = resolution.accountId;
         else delete nextMappings[method];
       }
-      if (statement?.parserId === "alipay") {
-        for (const method of paymentMethods)
-          delete nextMappings[methodSource(method).paymentMethod];
+      if (documents.some((doc) => doc.parserId === "alipay")) {
+        for (const method of paymentMethods) {
+          const source = methodSource(method);
+          if (source.system === "alipay") delete nextMappings[source.paymentMethod];
+        }
       }
       await ctx.api.storage.set(MAPPING_V2_KEY, JSON.stringify(nextMappings));
       const legacy = Object.fromEntries(
         Object.entries(nextMappings).filter(([key]) => !key.startsWith("[")),
       );
       if (!Object.keys(legacy).length) await ctx.api.storage.delete(MAPPING_KEY);
+      // 持久化投资账户映射，避免每次导入重复选择同一销售机构对应的证券账户。
+      const nextInvestmentMappings = { ...investmentMappings };
+      for (const entry of preview) {
+        if (!entry.row.investmentCandidate) continue;
+        const decision = decisions[rowKey(entry.row)] ?? {};
+        const chosen = resolveInvestmentAccountId(entry.row.source, decision, accounts, investmentMappings, entry.accountId);
+        if (chosen) nextInvestmentMappings[investmentMappingKey(entry.row.source)] = chosen;
+      }
+      if (Object.keys(nextInvestmentMappings).length) {
+        await ctx.api.storage.set(INVESTMENT_MAPPING_KEY, JSON.stringify(nextInvestmentMappings));
+      }
+      setInvestmentMappings(nextInvestmentMappings);
       setMappings(nextMappings);
       setMappingChoices(
         Object.fromEntries(
@@ -655,7 +754,9 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
     try {
       await ctx.api.storage.delete(MAPPING_KEY);
       await ctx.api.storage.delete(MAPPING_V2_KEY);
+      await ctx.api.storage.delete(INVESTMENT_MAPPING_KEY);
       setMappings({});
+      setInvestmentMappings({});
       setDecisions((current) =>
         Object.fromEntries(
           Object.entries(current).map(([line, decision]) => [
@@ -676,6 +777,7 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
 
   function cancel() {
     setDocuments([]);
+    setPendingPasswordFiles([]);
     setSelectedSheets({});
     fileBytes.current.clear();
     fileOptions.current.clear();
@@ -689,6 +791,9 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
     setTypeFilter("");
     setAccountFilter("");
     setStatusFilter("");
+    setBucketFilter("");
+    setSearchQuery("");
+    setShowFilePreview(false);
     setFile(null);
     setSubmission(null);
     setNavigationError("");
@@ -711,16 +816,31 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
     [busy],
   );
   const gridRows = useMemo(
-    () =>
-      preview
-        .filter(
-          (entry) =>
-            (!typeFilter || entry.kind === typeFilter) &&
-            (!accountFilter || entry.accountId === accountFilter) &&
-            (!statusFilter || entry.status === statusFilter),
-        )
-        .map((entry) => ({ ...entry, line: entry.row.source.lineNumber, id: rowKey(entry.row) })),
-    [preview, typeFilter, accountFilter, statusFilter],
+    () => {
+      const needle = searchQuery.trim().toLowerCase();
+      return preview
+        .filter((entry) => {
+          if (bucketFilter && bucketOf(entry) !== bucketFilter) return false;
+          if (typeFilter && entry.kind !== typeFilter) return false;
+          if (accountFilter && entry.accountId !== accountFilter) return false;
+          if (statusFilter && entry.status !== statusFilter) return false;
+          if (needle) {
+            const haystack = [
+              entry.row.source.merchant,
+              entry.row.source.description,
+              entry.row.source.category,
+              entry.row.source.paymentMethod,
+              entry.row.source.recordId,
+              entry.row.source.remark,
+              entry.reason,
+            ].join(" ").toLowerCase();
+            if (!haystack.includes(needle)) return false;
+          }
+          return true;
+        })
+        .map((entry) => ({ ...entry, line: entry.row.source.lineNumber, id: rowKey(entry.row) }));
+    },
+    [preview, bucketFilter, typeFilter, accountFilter, statusFilter, searchQuery],
   );
   const reviewSources = useMemo(() => {
     const byId = new Map(rows.map((row) => [rowKey(row), row]));
@@ -739,15 +859,12 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
     { id: "preview", label: "审核交易" },
     { id: "confirm", label: "导入" },
   ];
-  const statistics = (Object.keys(labels) as PreviewStatus[]).map((status) => {
-    const { tone, icon: Icon } = statusAppearance[status];
-    return {
-      label: labels[status],
-      value: n(counts[status] ?? 0),
-      tone,
-      icon: <Icon className="size-4" />,
-    };
-  });
+  const bucketCards: { key: UserBucket; label: string; value: number; tone: "success" | "warning" | "muted"; icon: typeof Icons.CheckCircle }[] = [
+    { key: "ready", label: bucketLabels.ready, value: buckets.ready, tone: "success", icon: Icons.CheckCircle },
+    { key: "attention", label: bucketLabels.attention, value: buckets.attention, tone: "warning", icon: Icons.AlertCircle },
+    { key: "skipped", label: bucketLabels.skipped, value: buckets.skipped + excludedSheets, tone: "muted", icon: Icons.MinusCircle },
+  ];
+  const uploadedChannels = [...new Set(documents.map((doc) => getStatementParser(doc.parserId).displayName))];
   function back() {
     if (step === "confirm") setStep("preview");
     else if (step === "preview") setStep(hasInvestments ? "assets" : "mapping");
@@ -776,7 +893,7 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
               <Button variant="outline" disabled={busy} onClick={() => void refresh()}>
                 {"刷新核对"}
               </Button>
-              <Button variant="ghost" disabled={busy || !file} onClick={() => setConfirmOpen(true)}>
+              <Button variant="ghost" disabled={busy || (!file && !documents.length && !pendingPasswordFiles.length)} onClick={() => setConfirmOpen(true)}>
                 {"结束 / 取消本次导入"}
               </Button>
             </div>
@@ -786,7 +903,20 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
           withPadding={false}
           className="min-h-0 flex-1 md:min-h-0 [&>div]:h-full [&>div]:min-h-0"
         >
-          <div className="h-full min-h-0 px-2 pt-2 pb-6 sm:px-4 sm:pt-4 md:px-6 md:pt-6">
+          <div className="flex h-full min-h-0 flex-col px-2 pt-2 pb-6 sm:px-4 sm:pt-4 md:px-6 md:pt-6">
+            <Tabs
+              value={activeTab}
+              onValueChange={(value) => setActiveTab(value as "import" | "reconcile" | "rules")}
+              className="flex min-h-0 flex-1 flex-col gap-3"
+            >
+              <TabsList className="w-fit shrink-0">
+                <TabsTrigger value="import">导入账单</TabsTrigger>
+                <TabsTrigger value="reconcile">关联与转账核对</TabsTrigger>
+                <TabsTrigger value="rules">
+                  映射与规则{rules.length ? ` (${n(rules.length)})` : ""}
+                </TabsTrigger>
+              </TabsList>
+              <TabsContent value="import" className="min-h-0 flex-1">
             <ImportWizardLayout
               isResult={step === "result"}
               steps={<WizardStepIndicator label={"导入进度"} steps={steps} currentStep={step} />}
@@ -801,7 +931,7 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                       loaded &&
                       (step !== "upload" || rows.length > 0) &&
                       !evaluated.error &&
-                      (step !== "preview" || !!counts.ready)
+                      ((step !== "preview" && step !== "confirm") || !!counts.ready)
                     }
                     nextLabel={
                       step === "confirm"
@@ -834,41 +964,113 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                   {message}
                 </AlertFeedback>
               )}
-              {recognizeInvestments && <StatementSavedInvestments ctx={ctx} activities={activities} busy={busy} onRefresh={refresh} />}
               {step === "upload" && (
                 <div className="space-y-4">
-                  <div className="flex items-center gap-2 text-sm">
-                    <Switch id="recognize-investments" aria-label="识别投资交易流水" checked={recognizeInvestments} disabled={busy}
-                      onCheckedChange={(checked) => setRecognizeInvestments(checked === true)} />
-                    <label htmlFor="recognize-investments">识别投资交易流水</label>
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 text-sm font-medium">
+                        <Switch id="recognize-investments" aria-label="识别投资交易流水" checked={recognizeInvestments} disabled={busy}
+                          onCheckedChange={(checked) => setRecognizeInvestments(checked === true)} />
+                        <label htmlFor="recognize-investments">识别投资交易流水</label>
+                      </div>
+                      <p className="text-muted-foreground text-xs">开启后银行流水中的疑似投资（基金、理财、证券）按资金转账处理；关闭时按普通收支导入。基金对账单始终按投资明细识别，上传后也可随时切换。</p>
+                    </div>
                   </div>
-                  <p className="text-muted-foreground text-sm">开启后银行流水中的疑似投资按资金转账处理，需确认投资账户；关闭时按普通收支导入。基金文件始终按投资明细处理，添加文件后也可随时切换。</p>
-                  <Input
-                    aria-label="来源账户标识"
-                    placeholder="银行账单缺少账号时，填写稳定的来源账户标识；不要使用文件名"
-                    value={sourceAccount}
-                    onChange={(event) => setSourceAccount(event.target.value)}
-                    disabled={busy}
-                  />
-                  <ImportChoice
-                    label="流水格式"
-                    value={format}
-                    disabled={busy}
-                    options={statementParsers.map((candidate) => ({
-                      value: candidate.id,
-                      label: `${candidate.displayName} ${candidate.formats.map((format) => format.toUpperCase()).join(" / ")}`,
-                    }))}
-                    onChange={(value) => {
-                      setFormat(value);
-                      setVariantId("");
-                      setPassword("");
-                      setCurrency("");
-                      setFile(null);
+                  <FileDropzone
+                    file={null}
+                    multiple
+                    onFileChange={(nextFile) => {
+                      if (nextFile) void upload(nextFile);
+                    }}
+                    onFilesChange={(nextFiles) => {
+                      void uploadFiles(nextFiles);
+                    }}
+                    isLoading={busy || !loaded}
+                    accept={[
+                      ...new Set(statementParsers.flatMap((candidate) => candidate.formats)),
+                    ]
+                      .map((item) => `.${item}`)
+                      .join(",")}
+                    error={error}
+                    labels={{
+                      choose: "选择账单文件（支持多选）",
+                      remove: "移除文件",
+                      processing: "正在识别并读取账单…",
+                      drop: "或直接拖拽多个 CSV / XLSX / PDF 到此处（自动识别渠道）",
+                      hint: "支持支付宝、微信、招行/工行/建行/中行/农行/交行/浦发/中信/民生/广发/兴业/微众、蚂蚁基金、天天基金（含加密 PDF）",
                     }}
                   />
+                  {file && error && <Button variant="outline" disabled={busy} onClick={() => void upload(file)}>重新读取当前文件</Button>}
+                  {pendingPasswordFiles.map((item) => (
+                    <div key={item.id} className="border-warning-subtle-border bg-warning-subtle/40 space-y-3 rounded-lg border p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="flex items-center gap-2 text-sm font-medium">
+                          <Icons.Lock className="size-4" />
+                          {item.file.name} 需要密码解锁
+                        </span>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => setPendingPasswordFiles((current) => current.filter((entry) => entry.id !== item.id))}
+                        >
+                          移除
+                        </Button>
+                      </div>
+                      <p className="text-muted-foreground text-xs">{item.error}（密码仅在本次会话内存中用于本地解密，不会保存。）</p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Input
+                          type="password"
+                          aria-label={`PDF 密码：${item.file.name}`}
+                          placeholder="输入 PDF 打开密码"
+                          autoComplete="off"
+                          value={item.password}
+                          disabled={busy}
+                          className="max-w-xs"
+                          onChange={(event) => {
+                            const nextPassword = event.target.value;
+                            setPendingPasswordFiles((current) =>
+                              current.map((entry) => (entry.id === item.id ? { ...entry, password: nextPassword } : entry)),
+                            );
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" && item.password && !busy) void unlockPendingPdf(item.id);
+                          }}
+                        />
+                        <Button disabled={busy || !item.password} onClick={() => void unlockPendingPdf(item.id)}>
+                          解锁并读取
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <ImportChoice
+                      label="流水格式"
+                      value={format}
+                      disabled={busy}
+                      options={statementParsers.map((candidate) => ({
+                        value: candidate.id,
+                        label: `${candidate.displayName} ${candidate.formats.map((item) => item.toUpperCase()).join(" / ")}`,
+                      }))}
+                      onChange={(value) => {
+                        setFormat(value);
+                        setVariantId("");
+                        setPassword("");
+                        setCurrency("");
+                        setFile(null);
+                      }}
+                    />
+                    <Input
+                      aria-label="来源账户标识"
+                      placeholder="来源账户标识（仅银行账单缺少账号时选填）"
+                      value={sourceAccount}
+                      onChange={(event) => setSourceAccount(event.target.value)}
+                      disabled={busy}
+                    />
+                  </div>
                   {format && (
-                    <>
-                      {!["alipay", "wechat", "jd", "mt", "feidee"].includes(format) && <Choice
+                    <div className="grid gap-3 sm:grid-cols-3">
+                      {!["alipay", "wechat", "jd", "mt", "feidee", "ant-fund", "tiantian-fund"].includes(format) && <Choice
                         label="账单币种（仅文件缺少币种时选择）"
                         value={currency}
                         options={["CAD", "USD", "CNY", "HKD", "JPY", "EUR", "GBP", "AUD", "SGD", "CHF"].map((code) => ({ value: code, label: code }))}
@@ -891,145 +1093,140 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                           disabled={busy}
                         />
                       )}
-                      <FileDropzone
-                        file={null}
-                        onFileChange={(nextFile) => {
-                          if (nextFile) void upload(nextFile);
-                        }}
-                        isLoading={busy || !loaded}
-                        accept={[
-                          ...new Set(statementParsers.flatMap((candidate) => candidate.formats)),
-                        ]
-                          .map((format) => `.${format}`)
-                          .join(",")}
-                        error={error}
-                        labels={{
-                          choose: "选择账单文件",
-                          remove: "移除文件",
-                          processing: "正在读取账单…",
-                          drop: "或拖拽文件",
-                          hint: statementParsers.map((candidate) => candidate.fileHint).join(" · "),
-                        }}
-                      />
-                      {file && error && <Button variant="outline" disabled={busy} onClick={() => void upload(file)}>重新读取当前文件</Button>}
-                      {documents.map((doc) => (
-                        <div key={doc.fileId} className="space-y-3 rounded-lg border p-3">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <Button variant="outline" onClick={() => setStatement(doc)}>
-                              {doc.fileName} · {getStatementParser(doc.parserId).displayName}
-                            </Button>
-                            <Button
-                              variant="outline"
-                              disabled={busy}
-                              onClick={() => {
-                                setRemoveId(doc.fileId!);
-                                setConfirmOpen(true);
-                              }}
-                            >
-                              移除文件
-                            </Button>
-                          </div>
-                          {doc.sheets?.filter((sheet) => sheet !== "PDF").map((sheet) => (
-                            <label key={sheet} className="me-4 inline-flex items-center gap-2">
-                              <Checkbox
-                                aria-label={`工作表：${doc.fileName}：${sheet}`}
-                                checked={
-                                  !selectedSheets[doc.fileId!] ||
-                                  selectedSheets[doc.fileId!].includes(sheet)
-                                }
-                                onCheckedChange={(checked) => {
-                                  setSelectedSheets((current) => {
-                                    const previous = current[doc.fileId!] ?? doc.sheets!;
-                                    return {
-                                      ...current,
-                                      [doc.fileId!]: checked
-                                        ? [...previous, sheet]
-                                        : previous.filter((name) => name !== sheet),
-                                    };
-                                  });
-                                }}
-                              />
-                              {sheet}
-                            </label>
-                          ))}
-                          {doc.warnings?.map((warning) => (
-                            <AlertFeedback key={warning} variant="warning" title="源文件核对">
-                              {warning}
-                            </AlertFeedback>
-                          ))}
-                          {doc.rows.some((row) => row.identityReason?.includes("来源账户")) && (
-                            <div className="space-y-2">
-                              <p>
-                                填写上方稳定来源账户标识后重新解析此文件；目标账户选择不影响来源身份。
-                              </p>
-                              <Button
-                                disabled={busy || !sourceAccount.trim()}
-                                onClick={async () => {
-                                  setBusy(true);
-                                  try {
-                                    const updated = await parseStatement(
-                                      fileBytes.current.get(doc.fileId!)!,
-                                      doc.fileName!,
-                                      { channel: doc.parserId, fileId: doc.fileId, sourceAccount, assets: ctx.assets, ...fileOptions.current.get(doc.fileId!) },
-                                    );
-                                    setDocuments((current) =>
-                                      current.map((item) =>
-                                        item.fileId === doc.fileId ? updated : item,
-                                      ),
-                                    );
-                                    setStatement(updated);
-                                  } catch (error) {
-                                    setError(
-                                      error instanceof Error ? error.message : "重新解析失败",
-                                    );
-                                  } finally {
-                                    setBusy(false);
-                                  }
-                                }}
-                              >
-                                补全来源账户并重新解析
-                              </Button>
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                      {statement && <StatementFilePreview key={statement.fileId} document={statement}
-                        pdf={statement.sheets?.includes("PDF") ? { bytes: fileBytes.current.get(statement.fileId!)!, options: { assets: ctx.assets, ...fileOptions.current.get(statement.fileId!) } } : undefined}
-                      />}
-                    </>
+                    </div>
                   )}
-                  <p className="text-muted-foreground text-sm">
-                    {"原文件只在本地读取，预览确认后才会保存账目。"}
+                  {documents.map((doc) => (
+                    <div key={doc.fileId} className="space-y-3 rounded-lg border p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Badge variant="secondary">{getStatementParser(doc.parserId).displayName}</Badge>
+                          <span className="text-sm font-medium">{doc.fileName}</span>
+                          <span className="text-muted-foreground text-xs">{n(doc.rows.length)} 条明细</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                              setStatement(doc);
+                              setShowFilePreview((current) => statement?.fileId === doc.fileId ? !current : true);
+                            }}
+                          >
+                            {statement?.fileId === doc.fileId && showFilePreview ? "收起预览" : "预览文件"}
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={busy}
+                            onClick={() => {
+                              setRemoveId(doc.fileId!);
+                              setConfirmOpen(true);
+                            }}
+                          >
+                            移除文件
+                          </Button>
+                        </div>
+                      </div>
+                      {doc.sheets?.filter((sheet) => sheet !== "PDF").map((sheet) => (
+                        <label key={sheet} className="me-4 inline-flex items-center gap-2 text-sm">
+                          <Checkbox
+                            aria-label={`工作表：${doc.fileName}：${sheet}`}
+                            checked={
+                              !selectedSheets[doc.fileId!] ||
+                              selectedSheets[doc.fileId!].includes(sheet)
+                            }
+                            onCheckedChange={(checked) => {
+                              setSelectedSheets((current) => {
+                                const previous = current[doc.fileId!] ?? doc.sheets!;
+                                return {
+                                  ...current,
+                                  [doc.fileId!]: checked
+                                    ? [...previous, sheet]
+                                    : previous.filter((name) => name !== sheet),
+                                };
+                              });
+                            }}
+                          />
+                          {sheet}
+                        </label>
+                      ))}
+                      {doc.warnings?.map((warning) => (
+                        <AlertFeedback key={warning} variant="warning" title="源文件核对">
+                          {warning}
+                        </AlertFeedback>
+                      ))}
+                      {doc.rows.some((row) => row.identityReason?.includes("来源账户")) && (
+                        <div className="space-y-2">
+                          <p className="text-sm">
+                            填写上方稳定来源账户标识后重新解析此文件；目标账户选择不影响来源身份。
+                          </p>
+                          <Button
+                            disabled={busy || !sourceAccount.trim()}
+                            onClick={async () => {
+                              setBusy(true);
+                              try {
+                                const updated = await parseStatement(
+                                  fileBytes.current.get(doc.fileId!)!,
+                                  doc.fileName!,
+                                  { channel: doc.parserId, fileId: doc.fileId, sourceAccount, assets: ctx.assets, ...fileOptions.current.get(doc.fileId!) },
+                                );
+                                setDocuments((current) =>
+                                  current.map((item) =>
+                                    item.fileId === doc.fileId ? updated : item,
+                                  ),
+                                );
+                                setStatement(updated);
+                              } catch (cause) {
+                                setError(
+                                  cause instanceof Error ? cause.message : "重新解析失败",
+                                );
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                          >
+                            补全来源账户并重新解析
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                  {statement && (
+                    <Accordion
+                      value={showFilePreview ? ["file-preview"] : []}
+                      onValueChange={(value) => setShowFilePreview(value.includes("file-preview"))}
+                      className="rounded-lg border"
+                    >
+                      <AccordionItem value="file-preview" className="border-0">
+                        <AccordionTrigger className="px-3 py-2 text-sm hover:no-underline">
+                          文件预览 · {statement.fileName}（{n(statement.rows.length)} 行）
+                        </AccordionTrigger>
+                        <AccordionContent className="px-3 pb-3">
+                          <StatementFilePreview
+                            key={statement.fileId}
+                            document={statement}
+                            pdf={statement.sheets?.includes("PDF") ? { bytes: fileBytes.current.get(statement.fileId!)!, options: { assets: ctx.assets, ...fileOptions.current.get(statement.fileId!) } } : undefined}
+                          />
+                        </AccordionContent>
+                      </AccordionItem>
+                    </Accordion>
+                  )}
+                  <p className="text-muted-foreground text-xs">
+                    {"原文件只在本地读取，预览确认后才会保存账目；可一次拖入银行、支付与基金对账单批量识别并自动关联。"}
                   </p>
                 </div>
               )}
               {step === "mapping" && (
                 <div className="space-y-4">
                   {renderIdentityConflicts()}
-                  <RulesEditor
-                    rules={rules}
-                    rows={rows}
-                    accounts={accountOptions}
-                    disabled={busy}
-                    onSave={async (next) => {
-                      await ctx.api.storage.set(RULES_KEY, JSON.stringify(next));
-                      setRules(next);
-                      setDecisions((current) =>
-                        Object.fromEntries(
-                          Object.entries(current).map(([key, decision]) => [
-                            key,
-                            { ...decision, confirmed: false },
-                          ]),
-                        ),
-                      );
-                    }}
-                  />
-                  {parser && (
+                  {uploadedChannels.length > 0 && (
                     <AlertFeedback
                       variant="warning"
-                      title={`${parser.displayName} · ${"映射实际资金账户"}`}
+                      title={`${uploadedChannels.join(" / ")} · 核对资金账户映射`}
                     >
-                      {parser.mappingHint(n(rows.length))}
+                      {uploadedChannels.length > 1
+                        ? `已读取 ${n(documents.length)} 份文件共 ${n(rows.length)} 条明细。高置信账户已自动预填，仅需补齐标黄项。`
+                        : parser?.mappingHint(n(rows.length))}
                     </AlertFeedback>
                   )}
                   {hasInvestments && <AlertFeedback variant="warning" title="基金持有账户">基金交易请选择人民币、按交易流水跟踪的证券账户。</AlertFeedback>}
@@ -1242,18 +1439,21 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                                   </ul>
                                 )}
                               </div>
-                              {renderDetails(
-                                preview.filter((entry) => mappingKey(entry.row.source) === method),
-                                methodLabel(method) || "未提供付款方式",
-                                pending,
-                              )}
+                              {(() => {
+                                const methodEntries = preview.filter((entry) => mappingKey(entry.row.source) === method);
+                                return renderDetails(
+                                  methodEntries,
+                                  methodLabel(method) || "未提供付款方式",
+                                  pending && methodEntries.length <= 10,
+                                );
+                              })()}
                             </div>
                           );
                         })}
                     </ImportMappingGroup>
                   ))}
                   {recognizeInvestments && <StatementInvestmentFunding ctx={ctx} preview={preview} decisions={decisions}
-                    accounts={accounts} activities={activities} busy={busy} onChange={changeDecision} mode="mapping" />}
+                    accounts={accounts} activities={activities} busy={busy} onChange={changeDecision} mode="mapping" investmentMappings={investmentMappings} />}
                   <Accordion className="rounded-lg border">
                     <AccordionItem value="fields" className="border-0">
                       <AccordionTrigger className="px-3 py-3 hover:no-underline">固定字段映射</AccordionTrigger>
@@ -1271,7 +1471,17 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                 <div className="space-y-4">
                   {renderIdentityConflicts()}
                   {recognizeInvestments && <StatementInvestmentFunding ctx={ctx} preview={preview} decisions={decisions}
-                    accounts={accounts} activities={activities} busy={busy} onChange={changeDecision} mode="review" />}
+                    accounts={accounts} activities={activities} busy={busy} onChange={changeDecision} mode="review" investmentMappings={investmentMappings} />}
+                  <StatementAssociations
+                    mode="preview"
+                    preview={preview}
+                    activities={activities}
+                    disabled={busy || !loaded}
+                    onCancelPreview={(entry, peerKey) => setDecisions((current) => ({ ...current,
+                      [rowKey(entry.row)]: { ...current[rowKey(entry.row)], cancelledAssociations: [...new Set([...(current[rowKey(entry.row)]?.cancelledAssociations ?? []), peerKey])] },
+                    }))}
+                    onCancelSaved={(id) => void cancelAssociation(id)}
+                  />
                   {preview
                     .filter(
                       (entry) =>
@@ -1289,7 +1499,33 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                         onChange={changeDecision}
                       />
                     ))}
-                  <ImportStatusCards items={statistics} />
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3" aria-label="三桶导入概览">
+                    {bucketCards.map(({ key, label, value, tone, icon: Icon }) => {
+                      const active = bucketFilter === key;
+                      const toneClasses = tone === "success"
+                        ? "border-success-subtle-border bg-success-subtle text-success-subtle-foreground"
+                        : tone === "warning"
+                          ? "border-warning-subtle-border bg-warning-subtle text-warning-subtle-foreground"
+                          : "border-border bg-muted text-muted-foreground";
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setBucketFilter((current) => (current === key ? "" : key))}
+                          className={`flex min-w-0 items-center gap-3 rounded-md border p-3 text-start transition ${toneClasses} ${active ? "ring-primary ring-2" : "hover:opacity-90"}`}
+                        >
+                          <span aria-hidden="true" className="flex size-8 shrink-0 items-center justify-center rounded-full bg-current/10">
+                            <Icon className="size-4" />
+                          </span>
+                          <div className="min-w-0">
+                            <div className="text-sm font-medium">{label}</div>
+                            <div className="text-lg font-semibold tabular-nums">{n(value)}</div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
                   <AlertFeedback
                     variant={blockedCount ? "warning" : "success"}
                     title={
@@ -1364,6 +1600,13 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                       }
                       filters={
                         <>
+                          <Input
+                            aria-label="搜索流水"
+                            placeholder="搜索商户、商品、订单号、备注…"
+                            value={searchQuery}
+                            onChange={(event) => setSearchQuery(event.target.value)}
+                            className="min-w-48 flex-1"
+                          />
                           <ImportChoice
                             label="筛选类型"
                             value={typeFilter}
@@ -1386,10 +1629,49 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                               value,
                               label,
                             }))}
-                            onChange={setStatusFilter}
+                            onChange={(nextStatus) => {
+                              setStatusFilter(nextStatus);
+                              if (nextStatus) setBucketFilter("");
+                            }}
                           />
                         </>
                       }
+                      batchActions={(selected, clearSelection) => (
+                        <>
+                          <div className="w-44">
+                            <Choice
+                              label="批量设置账户"
+                              value=""
+                              disabled={busy}
+                              options={accountOptions}
+                              onChange={(nextAccountId) => {
+                                if (!nextAccountId) return;
+                                selected
+                                  .filter((entry) => !locked(entry))
+                                  .forEach((entry) => changeDecision(entry.id, { accountId: nextAccountId }));
+                                clearSelection();
+                              }}
+                            />
+                          </div>
+                          <div className="w-36">
+                            <Choice
+                              label="批量设置性质"
+                              value=""
+                              disabled={busy}
+                              options={Object.entries(kinds)
+                                .filter(([value]) => value !== "investment")
+                                .map(([value, label]) => ({ value, label }))}
+                              onChange={(nextKind) => {
+                                if (!nextKind) return;
+                                selected
+                                  .filter((entry) => !locked(entry) && !entry.row.investmentCandidate)
+                                  .forEach((entry) => changeDecision(entry.id, { kind: nextKind as EntryKind }));
+                                clearSelection();
+                              }}
+                            />
+                          </div>
+                        </>
+                      )}
                       onDataChange={(next) => {
                         for (const entry of next) {
                           const before = preview.find(
@@ -1473,6 +1755,8 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                   description={submission.message}
                   statistics={[
                     { label: "本次确认新增活动", value: n(submission.created) },
+                    ...(submission.updated ? [{ label: "本次更新关联", value: n(submission.updated) }] : []),
+                    ...(submission.categorized ? [{ label: "系统规则自动分类", value: n(submission.categorized) }] : []),
                     { label: "本次来源行数", value: n(rows.length) },
                     {
                       label: submission.outcome === "uncertain" ? "待确认活动" : "仍待处理来源行",
@@ -1500,23 +1784,76 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                   <Button onClick={cancel}>{"开始新导入"}</Button>
                 </ImportResultSummary>
               )}
-              <div className="mt-6 space-y-3">
-              <StatementReconciliation documents={documents} preview={preview} />
-              <StatementAssociations preview={preview} activities={activities} disabled={busy || !loaded}
-                onCancelPreview={(entry, peerKey) => setDecisions((current) => ({ ...current,
-                  [rowKey(entry.row)]: { ...current[rowKey(entry.row)], cancelledAssociations: [...new Set([...(current[rowKey(entry.row)]?.cancelledAssociations ?? []), peerKey])] },
-                }))}
-                onCancelSaved={(id) => void cancelAssociation(id)}
-              />
-              <TransferPanel
-                ctx={ctx}
-                activities={activities}
-                accounts={accountOptions}
-                disabled={busy}
-                onRefresh={refresh}
-              />
-              </div>
+              {documents.length > 0 && (
+                <div className="mt-4">
+                  <StatementReconciliation documents={documents} preview={preview} />
+                </div>
+              )}
             </ImportWizardLayout>
+              </TabsContent>
+              <TabsContent value="reconcile" className="min-h-0 flex-1 overflow-y-auto">
+                <div className="space-y-4">
+                  <AlertFeedback variant="warning" title="历史关联与转账配对">
+                    集中管理已保存的银行与三方消费关联、投资资金与基金买卖关联，以及跨账户转账配对。
+                  </AlertFeedback>
+                  {activeTab === "reconcile" && (
+                    <>
+                      <StatementSavedInvestments ctx={ctx} activities={activities} busy={busy} onRefresh={refresh} />
+                      <StatementAssociations
+                        mode="saved"
+                        preview={preview}
+                        activities={activities}
+                        disabled={busy || !loaded}
+                        onCancelPreview={(entry, peerKey) => setDecisions((current) => ({ ...current,
+                          [rowKey(entry.row)]: { ...current[rowKey(entry.row)], cancelledAssociations: [...new Set([...(current[rowKey(entry.row)]?.cancelledAssociations ?? []), peerKey])] },
+                        }))}
+                        onCancelSaved={(id) => void cancelAssociation(id)}
+                      />
+                      <TransferPanel
+                        ctx={ctx}
+                        activities={activities}
+                        accounts={accountOptions}
+                        disabled={busy}
+                        onRefresh={refresh}
+                      />
+                    </>
+                  )}
+                </div>
+              </TabsContent>
+              <TabsContent value="rules" className="min-h-0 flex-1 overflow-y-auto">
+                <div className="space-y-4">
+                  <RulesEditor
+                    rules={rules}
+                    rows={rows}
+                    accounts={accountOptions}
+                    disabled={busy}
+                    onSave={async (next) => {
+                      await ctx.api.storage.set(RULES_KEY, JSON.stringify(next));
+                      setRules(next);
+                      setDecisions((current) =>
+                        Object.fromEntries(
+                          Object.entries(current).map(([key, decision]) => [
+                            key,
+                            { ...decision, confirmed: false },
+                          ]),
+                        ),
+                      );
+                    }}
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4">
+                    <div className="space-y-1">
+                      <p className="text-sm font-medium">已保存的账户映射</p>
+                      <p className="text-muted-foreground text-xs">
+                        付款方式映射 {n(Object.keys(mappings).length)} 项 · 投资账户映射 {n(Object.keys(investmentMappings).length)} 项
+                      </p>
+                    </div>
+                    <Button variant="outline" disabled={busy} onClick={() => void resetMappings()}>
+                      重置全部保存映射
+                    </Button>
+                  </div>
+                </div>
+              </TabsContent>
+            </Tabs>
           </div>
         </PageContent>
         <AlertDialog open={importSummaryOpen} onOpenChange={setImportSummaryOpen}>

@@ -38,7 +38,10 @@ export function StatementSkippedGroups({
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant="secondary">{group.label}</Badge>
             <span className="text-sm">
-              {n(group.count)} 笔 · {formatAmount(group.amount, group.currency, false)} {group.currency}
+              {n(group.count)} 笔 ·{" "}
+              {group.totals
+                .map((total) => `${formatAmount(total.amount, total.currency, false)} ${total.currency}`)
+                .join(" + ")}
             </span>
             {group.restorable && (
               <Button

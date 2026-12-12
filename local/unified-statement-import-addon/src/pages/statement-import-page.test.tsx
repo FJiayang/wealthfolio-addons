@@ -771,10 +771,10 @@ describe("shared statement wizard", () => {
     expect(container.querySelector('[aria-label="流水明细：未提供付款方式"]')!.querySelectorAll("tbody tr")).toHaveLength(6);
     expect(saveMany).not.toHaveBeenCalled();
   });
-  it("先选择格式，解析后留在上传页，下一步进入映射且不写账目", async () => {
+  it("支持直接拖拽自动识别渠道，解析后留在上传页，下一步进入映射且不写账目", async () => {
     const { ctx, saveMany } = context();
     await renderPage(ctx);
-    expect(container.querySelector('input[type="file"]')).toBeNull();
+    expect(container.querySelector('input[type="file"]')).not.toBeNull();
     await upload([csvRow()], false);
     expect(container.querySelector('[aria-current="step"]')?.getAttribute("aria-label")).toContain(
       "上传",
@@ -925,11 +925,9 @@ describe("shared statement wizard", () => {
     expect(container.textContent).toContain("已保存");
     await click("保存映射并预览");
     expect(saveMany).toHaveBeenCalledTimes(1);
-    expect(
-      Array.from(container.querySelectorAll("dl > div"))
-        .find((item) => item.querySelector("dt")?.textContent === "重复")!
-        .querySelector("dd")!.textContent,
-    ).toBe("1");
+    const skippedList = container.querySelector('[aria-label="未导入清单"]');
+    expect(skippedList?.textContent).toContain("已导入（重复）");
+    expect(skippedList?.textContent).toContain("1 笔");
   });
 
   it("多个高置信候选不自动选择，候选之外的人工选择仍可使用", async () => {

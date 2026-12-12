@@ -45,6 +45,11 @@ export function skipReasonOf(entry: PreviewRow): SkippedReason | undefined {
   return entry.skip ?? (entry.status === "duplicate" ? "duplicate" : entry.status === "excluded" ? "neutral" : "error");
 }
 
+export interface CurrencyTotal {
+  currency: string;
+  amount: string;
+}
+
 export interface SkipGroup {
   reason: SkippedReason;
   label: string;
@@ -52,6 +57,7 @@ export interface SkipGroup {
   count: number;
   amount: string;
   currency: string;
+  totals: CurrencyTotal[];
   restorable: boolean;
 }
 
@@ -65,21 +71,30 @@ export function groupSkipped(preview: PreviewRow[]): SkipGroup[] {
     const reason = skipReasonOf(entry)!;
     groups.set(reason, [...(groups.get(reason) ?? []), entry]);
   }
-  return [...groups].map(([reason, entries]) => ({
-    reason,
-    label: skipLabels[reason],
-    entries,
-    count: entries.length,
-    amount: entries.reduce((sum, entry) => {
+  return [...groups].map(([reason, entries]) => {
+    const byCurrency = new Map<string, string>();
+    for (const entry of entries) {
+      const currency = entry.row.source.currency || "CNY";
+      const prev = byCurrency.get(currency) ?? "0";
       try {
-        return add(sum, entry.amount || "0");
+        byCurrency.set(currency, add(prev, entry.amount || "0"));
       } catch {
-        return sum;
+        byCurrency.set(currency, prev);
       }
-    }, "0"),
-    currency: entries[0]?.row.source.currency ?? "CNY",
-    restorable: reason !== "duplicate" && reason !== "error",
-  }));
+    }
+    const totals = [...byCurrency.entries()].map(([currency, amount]) => ({ currency, amount }));
+    const first = totals[0] ?? { currency: "CNY", amount: "0" };
+    return {
+      reason,
+      label: skipLabels[reason],
+      entries,
+      count: entries.length,
+      amount: first.amount,
+      currency: first.currency,
+      totals,
+      restorable: reason !== "duplicate" && reason !== "error",
+    };
+  });
 }
 
 export function bucketCounts(preview: PreviewRow[]): Record<UserBucket, number> {

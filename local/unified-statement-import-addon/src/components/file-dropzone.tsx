@@ -10,6 +10,8 @@ interface FileDropzoneProps {
   labels: { choose: string; remove: string; processing: string; drop: string; hint: string };
   file: File | null;
   onFileChange: (file: File | null) => void;
+  onFilesChange?: (files: File[]) => void;
+  multiple?: boolean;
   isLoading?: boolean;
   accept?: string;
   isValid?: boolean;
@@ -20,6 +22,8 @@ export const FileDropzone = ({
   file,
   labels,
   onFileChange,
+  onFilesChange,
+  multiple = false,
   isLoading = false,
   accept = "*",
   isValid = true,
@@ -47,13 +51,15 @@ export const FileDropzone = ({
 
     if (isLoading) return;
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      onFileChange(e.dataTransfer.files[0]);
+      if (onFilesChange) onFilesChange(Array.from(e.dataTransfer.files));
+      else onFileChange(e.dataTransfer.files[0]);
     }
   };
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
-      onFileChange(e.target.files[0]);
+      if (onFilesChange) onFilesChange(Array.from(e.target.files));
+      else onFileChange(e.target.files[0]);
       e.target.value = "";
     }
   };
@@ -153,6 +159,7 @@ export const FileDropzone = ({
         onChange={handleFileInputChange}
         className="hidden"
         accept={accept}
+        multiple={multiple}
         disabled={isLoading}
       />
 

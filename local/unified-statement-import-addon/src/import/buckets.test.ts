@@ -56,4 +56,19 @@ describe("用户层三桶模型", () => {
     expect(bucketOf(fatal)).toBe("skipped");
     expect(skippedEntries([fatal])).toHaveLength(1);
   });
+
+  it("多币种未导入分组按币种分别汇总，不直接混加不同币种金额", () => {
+    const parsed = rows(
+      csvRow({ id: "cny-1", amount: "100.00", status: "交易关闭" }),
+      csvRow({ id: "usd-1", amount: "20.00", status: "交易关闭" }),
+    );
+    parsed[1].source.currency = "USD";
+    const preview = buildPreview(parsed, [cash], [], mapping, {});
+    const groups = groupSkipped(preview);
+    expect(groups).toHaveLength(1);
+    expect(groups[0].totals).toEqual([
+      { currency: "CNY", amount: "100.00" },
+      { currency: "USD", amount: "20.00" },
+    ]);
+  });
 });

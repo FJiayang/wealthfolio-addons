@@ -1,12 +1,16 @@
 import type { Account, ActivityCreate, ActivityUpdate, AssetResolutionInput } from "@wealthfolio/addon-sdk";
 import type { DraftLeg } from "../ant-fund/import-model";
-import { toImportRequest, unitPrice } from "../ant-fund/import-model";
+import { isCashDividend, toImportRequest, unitPrice } from "../ant-fund/import-model";
 import { compare } from "../parsers/decimal";
 import type { StatementRow, StatementSource } from "../parsers/types";
 import { METADATA_KEY, activityDate, readSources, rowKey, sourceKey, sourcesConflict, type Decisions, type ExistingActivity, type PreviewRow, type RowDecision } from "./ledger";
 import { classifyWalletSource } from "./wallet";
 
-export interface ImportOptions { recognizeInvestments?: boolean }
+export const INVESTMENT_MAPPING_KEY = "investment-account-mappings-v1";
+export interface ImportOptions {
+  recognizeInvestments?: boolean;
+  investmentMappings?: Record<string, string>;
+}
 export interface InvestmentLink {
   role: "trade" | "funding";
   investmentAccountId: string;
@@ -23,15 +27,15 @@ interface Value {
 export const legKey = (leg: DraftLeg) => `${leg.activityType}:${leg.code}`;
 const value = (activity: { metadata?: unknown }): Value => (activity.metadata as Record<string, Value>)[METADATA_KEY];
 const day = (date: string) => date.slice(0, 10).replaceAll("/", "-");
-const isBank = (source: StatementSource) => !["alipay", "wechat", "jd", "mt", "ant-fund"].includes(source.system);
+const isBank = (source: StatementSource) => !["alipay", "wechat", "jd", "mt", "ant-fund", "tiantian-fund"].includes(source.system);
 
 // 机构识别：基金侧平台标识来自文件（StatementSource.platform），银行侧对手为
-// 基金销售/管理/理财公司时给出规范化的机构键，不再一律判为 undefined。
-// 已知平台使用稳定键；其余基金公司按公司名兜底，便于同名机构两侧相等。
+// 基金销售/管理/理财/证券公司时给出规范化的机构键，不再一律判为 undefined。
+// 已知平台使用稳定键；其余基金/券商公司按公司名兜底，便于同名机构两侧相等。
 const institutionAliases: [RegExp, string][] = [
   [/蚂蚁[^\s]*基金|支付宝基金/, "ant-fund"],
   [/天天基金/, "tiantian"],
-  [/招银理财/, "cmb-wealth"],
+  [/招银理财|朝朝宝/, "cmb-wealth"],
 ];
 export function investmentInstitution(source: StatementSource): string | undefined {
   const text = `${source.platform ?? ""} ${source.merchant} ${source.description} ${source.txType ?? ""}`;
@@ -40,25 +44,69 @@ export function investmentInstitution(source: StatementSource): string | undefin
   if (!company) return undefined;
   return `fund:${(source.platform || source.merchant || source.description).normalize("NFKC").trim()}`;
 }
+export function isBrokerageFunding(source: StatementSource): boolean {
+  if (source.investment) return false;
+  const text = `${source.merchant} ${source.description} ${source.txType ?? ""}`;
+  return /证券|银证转账|三方存管|存管银行/.test(text);
+}
+export function investmentMappingKey(source: StatementSource): string {
+  const inst = investmentInstitution(source) ?? source.merchant.normalize("NFKC").trim();
+  return JSON.stringify([source.system, inst, source.currency]);
+}
+export function resolveInvestmentAccountId(
+  source: StatementSource,
+  decision: RowDecision,
+  accounts: Account[],
+  savedMappings: Record<string, string> = {},
+  cashAccountId = "",
+): string {
+  const securities = accounts.filter(
+    (account) =>
+      account.accountType === "SECURITIES" &&
+      account.trackingMode === "TRANSACTIONS" &&
+      account.currency === source.currency &&
+      account.id !== cashAccountId,
+  );
+  if (decision.investmentAccountId !== undefined) return decision.investmentAccountId;
+  const saved = savedMappings[investmentMappingKey(source)];
+  if (saved && securities.some((account) => account.id === saved)) return saved;
+  const inst = investmentInstitution(source);
+  const nameMatches = securities.filter((account) => {
+    const name = account.name.normalize("NFKC").trim();
+    if (inst === "ant-fund") return /蚂蚁基金|支付宝基金/.test(name);
+    if (inst === "tiantian") return /天天基金/.test(name);
+    if (inst === "cmb-wealth") return /招商银行理财|招银理财|朝朝宝/.test(name);
+    if (inst?.startsWith("fund:")) {
+      const target = inst.slice(5);
+      return name.length >= 2 && (target.includes(name) || name.includes(target));
+    }
+    return false;
+  });
+  return nameMatches.length === 1 ? nameMatches[0].id : "";
+}
 export function isInvestmentCash(row: StatementRow): boolean {
-  // 钱包白名单优先：朝朝宝、余额宝划转及货基快赎不是投资候选。
+  // 钱包白名单优先：未单独建账户的朝朝宝、余额宝划转及货基快赎不是投资候选。
   if (row.walletRule || classifyWalletSource(row.source)) return false;
-  return !row.source.investment && /基金|理财|证券|申购|赎回/.test(`${row.source.txType ?? ""} ${row.source.description} ${row.source.merchant}`);
+  return !row.source.investment && /基金|理财|证券|申购|赎回|银证转账/.test(`${row.source.txType ?? ""} ${row.source.description} ${row.source.merchant}`);
 }
 export type InvestmentTreatment = "transfer" | "income" | "expense";
 export function investmentTreatment(row: StatementRow, decision: RowDecision): InvestmentTreatment | undefined {
   if (decision.investmentTreatment) return decision.investmentTreatment;
+  if (row.investmentCandidate && row.walletRule === "朝朝宝划转") return "transfer";
   if (row.walletRule || classifyWalletSource(row.source)) return undefined;
   const text = `${row.source.txType ?? ""} ${row.source.description}`;
   if (/收益|分红|利息|管理费|手续费|服务费|税费|费用/.test(text)) return undefined;
+  if (isBrokerageFunding(row.source)) return "transfer";
   return /申购|赎回|买入|卖出/.test(text) ? "transfer" : undefined;
 }
 export function investmentCashKind(row: StatementRow): "transferIn" | "transferOut" | undefined {
   if (row.kind === "income" || row.kind === "transferIn" || row.source.direction === "收入") return "transferIn";
   if (row.kind === "expense" || row.kind === "transferOut" || row.source.direction === "支出") return "transferOut";
   const text = `${row.source.txType ?? ""} ${row.source.description}`;
-  if (/赎回|卖出/.test(text)) return "transferIn";
-  if (/申购|买入|购买/.test(text)) return "transferOut";
+  if (/朝朝宝\s*转出/.test(text)) return "transferIn";
+  if (/朝朝宝\s*转入/.test(text)) return "transferOut";
+  if (/赎回|卖出|转回|转出/.test(text)) return "transferIn";
+  if (/申购|买入|购买|转入/.test(text)) return "transferOut";
   return undefined;
 }
 export function investmentSignature(legs: DraftLeg[], accountId: string, assets: RowDecision["fundAssets"]) {
@@ -108,8 +156,9 @@ export function fundPreview(row: StatementRow, accountId: string, accounts: Acco
       return result("review", "旧基金订单的账户、资产或经济字段与来源不一致，请人工核对或跳过；不会重复创建");
     if (legacy.length > 1) return result("review", "发现多笔旧基金交易，请先核对历史重复");
     const asset = decision.fundAssets?.[legKey(leg)];
+    const cashDiv = isCashDividend(leg);
     const booking: Value["booking"] = { component, kind: "investment", amount: leg.amount, accountId,
-      quantity: leg.quantity, fee: leg.fee, tax: leg.tax ?? "0", date: leg.date + "T00:00:00Z", unitPrice: unitPrice(leg), asset };
+      quantity: cashDiv ? undefined : leg.quantity, fee: leg.fee, tax: leg.tax ?? "0", date: leg.date + "T00:00:00Z", unitPrice: unitPrice(leg), asset };
     const metadata: Value = { version: 1, sources: [row.source], booking,
       investment: { role: "trade", investmentAccountId: accountId, noLink: decision.noInvestmentLink } };
     if (legacy.length) {
@@ -119,26 +168,42 @@ export function fundPreview(row: StatementRow, accountId: string, accounts: Acco
     }
     if (!asset || decision.fundChecked !== investmentSignature(legs, accountId, decision.fundAssets))
       return result("review", decision.fundError || "请完成基金资产识别并核对");
+    const orderTag = row.source.system === "ant-fund"
+      ? `Ant Fund order:${transaction.orderId}`
+      : `${row.source.platform || "基金"}编号：${transaction.orderId}`;
     creates.push({ accountId, activityType: leg.activityType,
-      subtype: leg.subtype ?? (leg.activityType === "DIVIDEND" ? "DRIP" : undefined),
-      activityDate: booking.date!, asset, quantity: leg.quantity, unitPrice: booking.unitPrice,
+      subtype: cashDiv ? undefined : (leg.subtype ?? (leg.activityType === "DIVIDEND" ? "DRIP" : undefined)),
+      activityDate: booking.date!, asset, quantity: cashDiv ? undefined : leg.quantity, unitPrice: booking.unitPrice,
       amount: leg.amount, fee: leg.fee, tax: leg.tax ?? "0", currency: "CNY", status: "POSTED",
-      comment: `${leg.name} · Ant Fund order:${transaction.orderId} · ${legKey(leg)}`,
+      comment: `${leg.name} · ${orderTag} · ${legKey(leg)}`,
       metadata: { [METADATA_KEY]: metadata } });
   }
   return result(creates.length || updates.length ? "ready" : "duplicate",
     creates.length ? "投资交易已就绪；未匹配资金侧时可先导入" : updates.length ? "认领旧基金交易来源，不修改金额或份额" : "基金订单已导入，保留现有交易", creates, updates);
 }
 
-export function addFundingCounterpart(entry: PreviewRow, decision: RowDecision, accounts: Account[], saved: ExistingActivity[] = []) {
+export function addFundingCounterpart(
+  entry: PreviewRow,
+  decision: RowDecision,
+  accounts: Account[],
+  saved: ExistingActivity[] = [],
+  investmentMappings: Record<string, string> = {},
+) {
   if (entry.status !== "ready" || !entry.create) return;
-  const investmentAccount = accounts.find((account) => account.id === decision.investmentAccountId);
+  const targetAccountId = resolveInvestmentAccountId(entry.row.source, decision, accounts, investmentMappings, entry.accountId);
+  const investmentAccount = accounts.find((account) => account.id === targetAccountId);
   if (!investmentAccount || investmentAccount.accountType !== "SECURITIES" || investmentAccount.trackingMode !== "TRANSACTIONS" ||
     investmentAccount.id === entry.accountId || investmentAccount.currency !== entry.row.source.currency) {
     entry.status = "review"; entry.reason = "请确认资金转账对应的投资账户"; delete entry.create; entry.creates = []; return;
   }
   const main = entry.create;
-  const link: InvestmentLink = { role: "funding", investmentAccountId: investmentAccount.id, noLink: decision.noInvestmentLink };
+  // 券商银证转账（如广发证券）为 1 对 N 资金户划转，默认不要求与单笔买卖等额配对。
+  const brokerage = isBrokerageFunding(entry.row.source);
+  const link: InvestmentLink = {
+    role: "funding",
+    investmentAccountId: investmentAccount.id,
+    noLink: decision.noInvestmentLink ?? (brokerage || entry.row.walletRule === "朝朝宝划转" ? true : undefined),
+  };
   const group = `unified-investment:${sourceKey(entry.row.source)}`;
   main.sourceGroupId = group;
   main.metadata = { flow: { is_external: false }, [METADATA_KEY]: { ...value(main), investment: link } };
@@ -197,7 +262,7 @@ function unchanged(node: InvestmentNode): boolean {
     day(activityDate(activity)) === day(booking.date ?? node.source.date) &&
     activity.currency === node.source.currency &&
     (activity.activityTypeOverride ?? activity.activityType) === (booking.kind === "investment" ? booking.component.split(":")[1] : booking.kind === "transferIn" ? "TRANSFER_IN" : "TRANSFER_OUT") &&
-    (booking.kind !== "investment" || (activity.quantity != null && compare(String(activity.quantity), booking.quantity!) === 0 &&
+    (booking.kind !== "investment" || ((booking.quantity === undefined ? (activity.quantity == null || compare(String(activity.quantity), "0") === 0) : (activity.quantity != null && compare(String(activity.quantity), booking.quantity) === 0)) &&
       compare(String(activity.fee ?? "0"), booking.fee ?? "0") === 0 &&
       compare(String(activity.tax ?? "0"), booking.tax ?? "0") === 0 &&
       (booking.unitPrice === undefined || (activity.unitPrice != null && compare(String(activity.unitPrice), booking.unitPrice) === 0)) &&
@@ -362,9 +427,12 @@ export function applyInvestmentLinks(preview: PreviewRow[], activities: Existing
   }
   if (updates.size) {
     for (const entry of preview) entry.updates = [];
-    preview[0].updates = [...updates.values()];
-    if (!preview.some((entry) => entry.status === "ready") && preview[0].status === "duplicate") {
-      preview[0].status = "ready"; preview[0].reason = "更新投资来源及关联关系";
+    const host = preview.find((entry) => entry.status === "ready") ??
+      preview.find((entry) => entry.status === "duplicate") ??
+      preview[0];
+    host.updates = [...updates.values()];
+    if (!preview.some((entry) => entry.status === "ready") && host.status === "duplicate") {
+      host.status = "ready"; host.reason = "更新投资来源及关联关系";
     }
   }
   return preview;

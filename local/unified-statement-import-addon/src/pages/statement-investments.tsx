@@ -3,7 +3,7 @@ import type { Account, AddonContext, AssetResolutionInput } from "@wealthfolio/a
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger, AlertFeedback, Badge, Button, Checkbox, Icons, Input, Label, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Tooltip, TooltipContent, TooltipProvider, TooltipTrigger, useAmountFormatting, useDateFormatting } from "@wealthfolio/ui";
 import { ImportChoice, ImportReviewTable } from "@wealthfolio/import-wizard-ui";
 import type { DraftLeg } from "../ant-fund/import-model";
-import { cancelInvestmentLink, fundRequest, investmentCandidates, investmentNodes, investmentSignature, investmentTreatment, legKey, linkSavedInvestment } from "../import/investments";
+import { cancelInvestmentLink, fundRequest, investmentCandidates, investmentNodes, investmentSignature, investmentTreatment, legKey, linkSavedInvestment, resolveInvestmentAccountId } from "../import/investments";
 import { rowKey, type Decisions, type ExistingActivity, type PreviewRow, type RowDecision } from "../import/ledger";
 import { statementReference } from "./statement-presentation";
 import { getStatementParser } from "../parsers";
@@ -134,7 +134,7 @@ export function StatementInvestmentReview({ ctx, preview, decisions, busy, onCha
   </div>;
 }
 
-export function StatementInvestmentFunding({ preview, decisions, accounts, activities, busy, onChange, mode }: Props & { mode: "mapping" | "review" }) {
+export function StatementInvestmentFunding({ preview, decisions, accounts, activities, busy, onChange, mode, investmentMappings = {} }: Props & { mode: "mapping" | "review"; investmentMappings?: Record<string, string> }) {
   const { formatAmount } = useAmountFormatting();
   const { formatDateTime, formatDate } = useDateFormatting();
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
@@ -163,9 +163,11 @@ export function StatementInvestmentFunding({ preview, decisions, accounts, activ
         assignedTreatments.size && treatments.some((treatment) => treatment === undefined) ? "部分未设置" : "请选择";
       const eligible = entries.filter((entry) => investmentTreatment(entry.row, decisions[rowKey(entry.row)] ?? {}) === "transfer");
       const pendingTreatment = treatments.filter((treatment) => treatment === undefined).length;
+      const effectiveInvestor = (entry: PreviewRow) =>
+        resolveInvestmentAccountId(entry.row.source, decisions[rowKey(entry.row)] ?? {}, accounts, investmentMappings, entry.accountId);
       const pendingInvestment = eligible.filter((entry) => !groupAccounts.some((account) =>
-        account.id === decisions[rowKey(entry.row)]?.investmentAccountId && account.id !== entry.accountId)).length;
-      const accountIds = eligible.map((entry) => decisions[rowKey(entry.row)]?.investmentAccountId || "");
+        account.id === effectiveInvestor(entry) && account.id !== entry.accountId)).length;
+      const accountIds = eligible.map((entry) => effectiveInvestor(entry));
       const assignedAccounts = new Set(accountIds.filter(Boolean));
       const groupValue = accountIds.length && accountIds.every((id) => id === accountIds[0]) ? accountIds[0] : "";
       const accountPlaceholder = assignedAccounts.size > 1 ? "多个投资账户" :
@@ -200,7 +202,7 @@ export function StatementInvestmentFunding({ preview, decisions, accounts, activ
                   const row = entry.row, key = rowKey(row), decision = decisions[key] ?? {};
                   const treatment = investmentTreatment(row, decision);
                   const direction = entry.kind === "transferIn" || entry.kind === "transferOut" ? entry.kind : "";
-                  const investor = decision.investmentAccountId ?? "";
+                  const investor = effectiveInvestor(entry);
                   const investorOptions = groupAccounts.filter((account) => account.id !== entry.accountId).map((account) => ({ value: account.id, label: account.name }));
                   const validInvestor = investorOptions.some((account) => account.value === investor);
                   const label = `${row.source.fileName} 第 ${row.source.lineNumber} 行`;
@@ -299,7 +301,7 @@ export function StatementInvestmentFunding({ preview, decisions, accounts, activ
         <p className="text-muted-foreground text-sm">批量设置后仍可逐笔调整；与资金账户相同的投资账户不会被填充。普通收入和支出只记入资金账户；投资账户仅用于投资资金转账。</p>
         {accountDisabledReason && <p className={eligible.length ? "text-warning text-sm" : "text-muted-foreground text-sm"}>{accountDisabledReason}</p>}
         {eligible.length > 0 && <Button variant="outline" disabled={busy} onClick={() => eligible.filter((entry) => {
-            const id = decisions[rowKey(entry.row)]?.investmentAccountId;
+            const id = effectiveInvestor(entry);
             return entry.status !== "error" && !!entry.accountId && ["transferIn", "transferOut"].includes(entry.kind ?? "") &&
               groupAccounts.some((account) => account.id === id && account.id !== entry.accountId);
           }).forEach((entry) => onChange(rowKey(entry.row), { confirmed: true }))}>批量核对本组资金流水</Button>}

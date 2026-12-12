@@ -67,7 +67,7 @@ export const antFundParser: StatementParser = {
 
 export async function parseAntFundPdf(bytes: Uint8Array, fileName: string, options: ParseOptions): Promise<StatementDocument> {
   if (!options.assets) throw new Error("缺少本地 PDF 字体资源");
-  const extracted = await parsePdf(bytes, options.assets, () => {});
+  const extracted = await parsePdf(bytes, options.assets, () => {}, undefined, options.password);
   const drafts = createDrafts(extracted);
   const groups = new Map<string, StatementRow>();
   for (const draft of drafts) {

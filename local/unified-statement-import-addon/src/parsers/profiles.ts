@@ -623,6 +623,13 @@ const variantLabels: Record<string, string> = {
   "feidee-web-transfer": "网页转账工作表",
 };
 
+const channelCategoryLabels: Partial<Record<string, string>> = {
+  wechat: "微信分类",
+  jd: "京东分类",
+  mt: "美团分类",
+  feidee: "随手记分类",
+};
+
 export const channelParsers: StatementParser[] = [...new Set(profiles.map((p) => p.channel))].map(
   (channel) => {
     const variants = profiles.filter((p) => p.channel === channel);
@@ -634,6 +641,7 @@ export const channelParsers: StatementParser[] = [...new Set(profiles.map((p) =>
       })),
       id: channel,
       displayName: name,
+      categoryLabel: channelCategoryLabels[channel],
       formats: ["csv", "xls", "xlsx", ...(["cmb", "cmbc", "icbc", "boc", "webank"].includes(channel) ? ["pdf"] : [])],
       uploadLabel: `上传${name}账单`,
       fileHint: `${name} · CSV / XLS / XLSX${["cmb", "cmbc", "icbc", "boc", "webank"].includes(channel) ? " / PDF" : ""}`,

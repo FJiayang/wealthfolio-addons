@@ -72,4 +72,39 @@ describe("钱包类白名单", () => {
     const [on] = buildPreview(rows, accounts, [], mappings, {}, [], options);
     expect(on.row.investmentCandidate).toBe(true);
   });
+
+  it("用户单独建了余额宝或招商银行理财账户时，不静默吞掉划转而是保留为转账或投资资金", async () => {
+    const trackedAccounts = [
+      account(),
+      { ...account("yeb", "CASH"), name: "支付宝-余额宝" },
+      { ...account("cmb-wealth", "SECURITIES"), name: "招商银行理财" },
+    ];
+    const yebRow = alipay("余额宝-自动转入");
+    const [yebEntry] = buildPreview([yebRow], trackedAccounts, [], { 余额宝: "cash" }, {}, [], options);
+    expect(yebEntry.status).toBe("review");
+    expect(yebEntry.skip).toBeUndefined();
+    expect(yebEntry.kind).toBe("transferOut");
+
+    const cmbRows = await cmb(["2025-01-01,CNY,-500.00,1000.00,朝朝宝转入,招商银行"]);
+    const [cmbEntry] = buildPreview(cmbRows, trackedAccounts, [], { [mappingKey(cmbRows[0].source)]: "cash" }, {}, [], options);
+    expect(cmbEntry.status).toBe("ready");
+    expect(cmbEntry.creates).toHaveLength(2);
+    expect(cmbEntry.creates![0]).toMatchObject({ accountId: "cash", activityType: "TRANSFER_OUT" });
+    expect(cmbEntry.creates![1]).toMatchObject({ accountId: "cmb-wealth", activityType: "TRANSFER_IN" });
+    expect(cmbEntry.investmentLink?.noLink).toBe(true);
+  });
+
+  it("广发证券银证转账自动识别为 1 对 N 资金转账，自动匹配同名证券账户且默认无需单笔买卖配对", async () => {
+    const gfAccounts = [
+      account(),
+      { ...account("gf-sec", "SECURITIES"), name: "广发证券" },
+    ];
+    const rows = await cmb(["2025-01-01,CNY,-50000.00,10000.00,银证转账,广发证券股份有限公司"]);
+    const [entry] = buildPreview(rows, gfAccounts, [], { [mappingKey(rows[0].source)]: "cash" }, {}, [], options);
+    expect(entry.status).toBe("ready");
+    expect(entry.creates).toHaveLength(2);
+    expect(entry.creates![0]).toMatchObject({ accountId: "cash", activityType: "TRANSFER_OUT", amount: "50000.00" });
+    expect(entry.creates![1]).toMatchObject({ accountId: "gf-sec", activityType: "TRANSFER_IN", amount: "50000.00" });
+    expect(entry.investmentLink?.noLink).toBe(true);
+  });
 });
