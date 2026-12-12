@@ -237,3 +237,11 @@ it("商户冲突、渠道冲突和卡号冲突均不归零", () => {
     expect(preview(rows).every(entry => !entry.association)).toBe(true);
   }
 });
+it("多笔候选只关联所选银行流水，另一笔独立入账",()=>{
+  const rows=[...pair(),row("cmb","other")];
+  const [group]=preview(rows)[0].groups!;
+  const resolved=preview(rows,[],{[group.id]:{group:{action:"pair",peer:sourceKey(rows[2].source)}}});
+  expect(resolved.map(e=>e.amount)).toEqual(["0.00","10.00","10.00"]);
+  expect(resolved[2].association?.role).toBe("bank");
+  expect(resolved[1].association).toBeUndefined();
+});

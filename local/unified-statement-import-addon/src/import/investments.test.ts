@@ -327,3 +327,64 @@ it("银行快捷支付继承支付宝投资凭据，关闭投资识别时两边�
   expect(preview(rows).flatMap(e => e.creates ?? []).map(c=>c.activityType).sort()).toEqual(["TRANSFER_IN","TRANSFER_OUT"]);
   expect(buildPreview(rows,accounts,[],Object.fromEntries(rows.map(r=>[mappingKey(r.source),"cash"])),{}).every(e=>e.skip==="investment-off")).toBe(true);
 });
+
+import {executeRepairs, pendingPairs, finishRepair} from "./repair";
+import type { TransferHost } from "./transfers";
+function repairHost() {
+  const h=host();
+  const api = {
+    ...h.api.activities,
+    saveMany: async (req: ActivityBulkMutationRequest) => {
+      for(const patch of req.updates ?? []) expect(patch.sourceGroupId).toBeUndefined();
+      return h.api.activities.saveMany(req);
+    },
+    getTransferPair: async (id:string) => {
+      const group=h.stored.find(a=>a.id===id)?.sourceGroupId;
+      if(!group) return null;
+      const pair=h.stored.filter(a=>a.sourceGroupId===group);
+      return {transferOut:pair.find(a=>a.activityType==="TRANSFER_OUT"),transferIn:pair.find(a=>a.activityType==="TRANSFER_IN")};
+    },
+    linkTransfer: async (a:string,b:string)=>{
+      const pair=h.stored.filter(r=>[a,b].includes(r.id));
+      pair.forEach(r=>r.sourceGroupId="paired");
+      return pair;
+    }
+  } as typeof h.api.activities & TransferHost;
+  return {...h,api};
+}
+function shortcut() {
+  const cash=bank(),pay=bank("ali");
+  Object.assign(cash.source,{merchant:"支付宝",description:"快捷支付",datePrecision:"datetime"});
+  Object.assign(pay.source,{system:"alipay",paymentMethod:"招商银行(1234)",datePrecision:"datetime"});
+  return [fund(),cash,pay];
+}
+it.each(["012","021","102","120","201","210"])("三份凭据同批、分批与重导 %s",async order=>{
+  const rows=shortcut(), h=repairHost();
+  expect(preview([...order].map(i=>rows[Number(i)])).flatMap(e=>e.creates??[])).toHaveLength(3);
+  for(const i of order) {
+    const row=rows[Number(i)], batch=[row];
+    let plan=preview(batch,h.stored);
+    if(plan[0].repair) {
+      await executeRepairs(h.api,[plan[0].repair]);
+      plan=preview(batch,h.stored);
+    }
+    if(plan[0].status==="ready") await h.submit(batch,{[mappingKey(row.source)]:i==="0"?"fund":"cash"},decisions(batch),plan,[],options);
+  }
+  expect(h.stored.map(a=>a.activityType).sort()).toEqual(["BUY","TRANSFER_IN","TRANSFER_OUT"]);
+  expect(investmentNodes(h.stored).every(n=>n.metadata.investment?.peerKey)).toBe(true);
+  expect(preview(rows,h.stored).every(e=>e.status==="duplicate")).toBe(true);
+});
+it("修正不覆盖人工编辑，配对失败重试时不重新创建活动", async()=>{
+  const [,cash,pay]=shortcut(), h=repairHost();
+  const first=saved(preview([cash])[0].create!,"original");
+  h.stored.push(first);
+  expect(preview([pay],[{...first,isUserModified:true}])[0].repair?.blocked).toBeTruthy();
+  const proposal=preview([pay],h.stored)[0].repair!;
+  await expect(executeRepairs({...h.api,linkTransfer:async()=>{throw Error("offline")}},[proposal])).rejects.toThrow();
+  const [pending]=pendingPairs(h.stored);
+  expect(h.stored).toHaveLength(2);
+  await finishRepair(h.api,pending.out,pending.incoming);
+  expect(pendingPairs(h.stored)).toHaveLength(0);
+  await expect(executeRepairs(h.api,[proposal])).rejects.toThrow();
+  expect(h.stored).toHaveLength(2);
+});
