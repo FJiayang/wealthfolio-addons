@@ -60,7 +60,7 @@ describe("银行与三方消费自动关联", () => {
     const rows = pair();
     rows[0].source.date = "2025-01-01T16:01:00.000Z"; rows[0].source.originalTime = "2025-01-02 00:01:00";
     Object.assign(rows[1].source, { date: "2025-01-02T04:00:00.000Z", originalTime: "2025-01-02", datePrecision: "date" });
-    expect(preview(rows)[0].association).toBeDefined();
+    expect(preview(rows)[0].status).toBe("review");
     rows[1].source.originalTime = "2025-01-03";
     expect(preview(rows)[0].association).toBeUndefined();
   });
@@ -79,7 +79,7 @@ describe("银行与三方消费自动关联", () => {
   it("任一方多候选都不关联，不能以最近时间猜测", () => {
     for (const rows of [[...pair(), row("cmb", "second-bank")], [...pair(), row("wechat")]]) {
       const entries = preview(rows);
-      expect(entries.every((entry) => !entry.association)).toBe(true);
+      expect(entries.every((entry) => !entry.association && entry.status === "review")).toBe(true);
       expect(entries.some((entry) => entry.reason.includes("多笔"))).toBe(true);
     }
   });
@@ -181,7 +181,7 @@ describe("银行与三方消费自动关联", () => {
     alipayRow.source.description = "美式咖啡";
     alipayRow.source.category = "餐饮美食";
     const bankRow = row("cmb", "cmb-enrich");
-    bankRow.source.merchant = "财付通";
+    bankRow.source.merchant = "支付宝快捷支付";
     bankRow.source.description = "快捷支付";
     bankRow.source.category = "";
 
@@ -192,9 +192,9 @@ describe("银行与三方消费自动关联", () => {
     expect(sameBatch[1].create?.comment).toContain("虚构咖啡店");
     expect(sameBatch[1].create?.comment).toContain("美式咖啡");
     expect(sameBatch[1].create?.comment).toContain("支付宝分类：餐饮美食");
-    expect(sameBatch[1].create?.comment).toContain("财付通");
+    expect(sameBatch[1].create?.comment).toContain("支付宝快捷支付");
 
-    // 2. 先导银行、再导支付宝（且第 0 行为关闭跳过行）：updates 不被丢弃，且触发 spending.rerunRules(false)
+    // 2. 先导银行、再导支付宝（且第 0 行为关闭跳过行）：updates 不被丢弃，且触发 spending.rerunRules(true)
     const bankOnly = preview([bankRow])[0];
     const savedBank = activity(bankOnly.create!, "bank-existing");
     const rerunRules = vi.fn(async () => 1);
@@ -214,7 +214,7 @@ describe("银行与三方消费自动关联", () => {
       reviewed,
     );
     expect(submitResult).toMatchObject({ outcome: "success", created: 1, updated: 1, categorized: 1 });
-    expect(rerunRules).toHaveBeenCalledWith(false);
+    expect(rerunRules).toHaveBeenCalledWith(true);
     const bankUpdate = mock.saveMany.mock.calls[0][0].updates![0];
     expect(bankUpdate.comment).toContain("支付宝分类：餐饮美食");
     expect(bankUpdate.comment).toContain("虚构咖啡店");
@@ -225,6 +225,15 @@ describe("银行与三方消费自动关联", () => {
     const cancelUpdates = cancelSavedAssociation(mock.stored, mock.stored.find((item) => item.id !== "bank-existing")!.id);
     const bankCancel = cancelUpdates.find((item) => item.id === "bank-existing")!;
     expect(bankCancel.comment).not.toContain("支付宝分类：餐饮美食");
-    expect(bankCancel.comment).toContain("财付通");
+    expect(bankCancel.comment).toContain("支付宝快捷支付");
   });
+});
+
+it("商户冲突、渠道冲突和卡号冲突均不归零", () => {
+  for (const patch of [{ merchant: "加油站" }, { description: "财付通" }, { paymentMethod: "招商银行(5678)" }]) {
+    const rows = pair();
+    rows[0].source.merchant = "咖啡厅";
+    Object.assign(rows[1].source, patch);
+    expect(preview(rows).every(entry => !entry.association)).toBe(true);
+  }
 });

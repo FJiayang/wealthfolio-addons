@@ -318,3 +318,12 @@ describe("投资资金及基金交易", () => {
     expect(preview(rows, stored).every((entry) => !entry.investmentLink?.peerKey)).toBe(true);
   });
 });
+
+it("银行快捷支付继承支付宝投资凭据，关闭投资识别时两边一起跳过", () => {
+  const cash = bank(), payment = bank("ali-buy");
+  Object.assign(cash.source, { merchant: "支付宝", description: "快捷支付", datePrecision: "datetime" });
+  Object.assign(payment.source, { system: "alipay", paymentMethod: "招商银行(1234)", datePrecision: "datetime" });
+  const rows = [cash, payment];
+  expect(preview(rows).flatMap(e => e.creates ?? []).map(c=>c.activityType).sort()).toEqual(["TRANSFER_IN","TRANSFER_OUT"]);
+  expect(buildPreview(rows,accounts,[],Object.fromEntries(rows.map(r=>[mappingKey(r.source),"cash"])),{}).every(e=>e.skip==="investment-off")).toBe(true);
+});
