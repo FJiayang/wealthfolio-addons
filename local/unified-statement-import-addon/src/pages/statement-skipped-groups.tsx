@@ -15,6 +15,7 @@ export function StatementSkippedGroups({
   busy,
   excludedSheets = 0,
   onRestore,
+  onEnableInvestments,
 }: {
   preview: PreviewRow[];
   accounts: { value: string; label: string }[];
@@ -22,6 +23,7 @@ export function StatementSkippedGroups({
   // 未勾选工作表排除的行数（这些行没有进入预览，仅计数展示）。
   excludedSheets?: number;
   onRestore(reason: SkippedReason, entries: PreviewRow[]): void;
+  onEnableInvestments?: () => void;
 }) {
   const { formatAmount } = useAmountFormatting();
   const { formatDecimal } = useNumberFormatting();
@@ -43,6 +45,15 @@ export function StatementSkippedGroups({
                 .map((total) => `${formatAmount(total.amount, total.currency, false)} ${total.currency}`)
                 .join(" + ")}
             </span>
+            {group.reason === "investment-off" && onEnableInvestments && (
+              <Button
+                size="sm"
+                disabled={busy}
+                onClick={onEnableInvestments}
+              >
+                开启投资识别
+              </Button>
+            )}
             {group.restorable && (
               <Button
                 variant="outline"
@@ -50,10 +61,15 @@ export function StatementSkippedGroups({
                 disabled={busy}
                 onClick={() => onRestore(group.reason, group.entries)}
               >
-                恢复导入本组
+                {group.reason === "investment-off" ? "按普通收支恢复本组" : "恢复导入本组"}
               </Button>
             )}
           </div>
+          {group.reason === "investment-off" && (
+            <p className="text-muted-foreground mt-2 text-sm">
+              检测到基金、理财或证券相关流水，为避免误计入普通消费默认未导入。点击“开启投资识别”可立即按投资资金转账处理，无需重新上传文件；若确为普通消费，可恢复并核对确认。
+            </p>
+          )}
           {group.reason === "closed" && (
             <p className="text-muted-foreground mt-2 text-sm">
               账单显示交易已关闭或已撤销。恢复后需逐笔核对确认，核实无误才会导入。

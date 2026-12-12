@@ -1237,4 +1237,42 @@ describe("shared statement wizard", () => {
     expect(saveMany.mock.calls[0][0].creates).toHaveLength(1);
     expect(saveMany.mock.calls[0][0].creates?.[0].comment).not.toContain("closed");
   });
+
+  it("P0-1：默认关闭投资识别时，银行基金申购不会误当普通消费，点击开启投资识别无需重传即转投资转账", async () => {
+    const cmbCard = { ...account("cash", "CASH"), name: "招商银行" };
+    const ttSec = { ...account("tt-sec", "SECURITIES"), name: "天天基金" };
+    const { ctx, saveMany } = context("", [cmbCard, ttSec]);
+    await renderPage(ctx);
+    const file = new File([
+      "账号：synthetic-card\n记账日期,货币,交易金额,联机余额,交易摘要,对手信息\n" +
+      "2026-01-01,CNY,-30.00,970.00,餐饮消费,虚构餐厅\n" +
+      "2026-01-02,CNY,-100.00,870.00,基金申购,天天基金销售",
+    ], "synthetic-cmb.csv");
+    const input = container.querySelector('input[type="file"]')!;
+    Object.defineProperty(input, "files", { configurable: true, value: [file] });
+    await act(async () => input.dispatchEvent(new Event("change", { bubbles: true })));
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(container.textContent).toContain("synthetic-cmb.csv");
+    });
+    await click("补齐映射");
+    expect(container.textContent).toContain("检测到疑似投资流水（当前未开启投资识别）");
+    await click("保存映射并预览");
+    // 只有 30 元餐饮消费是就绪行，100 元基金申购安全留在未导入清单，不会被误记成普通支出！
+    expect(container.textContent).toContain("疑似投资（未开启投资识别）");
+    expect(container.textContent).toContain("所有 1 笔记录已就绪");
+    // 一键开启投资识别，无需重新上传，100 元基金申购自动匹配“天天基金”并变为双边投资资金转账！
+    await click("开启投资识别");
+    expect(container.textContent).not.toContain("疑似投资（未开启投资识别）");
+    expect(container.textContent).toContain("所有 2 笔记录已就绪");
+    await click("提交确认");
+    await click("导入 2 笔");
+    expect(saveMany).toHaveBeenCalledOnce();
+    const creates = saveMany.mock.calls[0][0].creates ?? [];
+    expect(creates.map((c) => [c.accountId, c.activityType, c.amount])).toEqual([
+      ["cash", "WITHDRAWAL", "30.00"],
+      ["cash", "TRANSFER_OUT", "100.00"],
+      ["tt-sec", "TRANSFER_IN", "100.00"],
+    ]);
+  });
 });

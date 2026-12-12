@@ -71,6 +71,7 @@ import {
   INVESTMENT_MAPPING_KEY,
   investmentMappingKey,
   investmentTreatment,
+  isInvestmentCash,
   resolveInvestmentAccountId,
 } from "../import/investments";
 import { bucketCounts, bucketLabels, bucketOf, type SkippedReason, type UserBucket } from "../import/buckets";
@@ -973,7 +974,7 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                           onCheckedChange={(checked) => setRecognizeInvestments(checked === true)} />
                         <label htmlFor="recognize-investments">识别投资交易流水</label>
                       </div>
-                      <p className="text-muted-foreground text-xs">开启后银行流水中的疑似投资（基金、理财、证券）按资金转账处理；关闭时按普通收支导入。基金对账单始终按投资明细识别，上传后也可随时切换。</p>
+                      <p className="text-muted-foreground text-xs">开启后将银行/支付中的基金、理财、证券资金按投资转账处理；关闭时疑似投资流水默认跳过，不会误记为普通消费，添加文件后仍可随时切换。</p>
                     </div>
                   </div>
                   <FileDropzone
@@ -1230,6 +1231,18 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                     </AlertFeedback>
                   )}
                   {hasInvestments && <AlertFeedback variant="warning" title="基金持有账户">基金交易请选择人民币、按交易流水跟踪的证券账户。</AlertFeedback>}
+                  {!recognizeInvestments && preview.some((entry) => entry.skip === "investment-off") && (
+                    <AlertFeedback variant="warning" title="检测到疑似投资流水（当前未开启投资识别）">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          有 {n(preview.filter((entry) => entry.skip === "investment-off").length)} 笔疑似基金、理财或证券资金流水，为避免误记为普通消费已默认跳过。
+                        </span>
+                        <Button size="sm" variant="outline" disabled={busy} onClick={() => setRecognizeInvestments(true)}>
+                          开启投资识别
+                        </Button>
+                      </div>
+                    </AlertFeedback>
+                  )}
                   {incompleteInvestmentMappings.length > 0 && <AlertFeedback variant="warning" title="请补齐投资流水配置">仍有 {n(incompleteInvestmentMappings.length)} 笔流水待配置：{[...investmentIssueCounts].map(([issue, count]) => `${issue} ${n(count)} 笔`).join("；")}。</AlertFeedback>}
                   {!accounts.length && (
                     <AlertFeedback variant="warning" title={"待确认"}>
@@ -1564,7 +1577,10 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                           };
                         return null;
                       }}
-                      canSelect={(entry) => !entry.row.excluded && entry.status !== "duplicate"}
+                      canSelect={(entry) =>
+                        entry.status !== "duplicate" &&
+                        (!entry.row.excluded || decisions[entry.id]?.excluded === false)
+                      }
                       onSkip={(entries) =>
                         entries.forEach((entry) => changeDecision(entry.id, { excluded: true }))
                       }
@@ -1576,7 +1592,10 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                         Boolean(
                           entry.row.reviewReason ||
                           entry.kind === "transferIn" ||
-                          entry.kind === "transferOut",
+                          entry.kind === "transferOut" ||
+                          entry.row.excluded ||
+                          entry.row.parseStatus === "hardSkip" ||
+                          (!recognizeInvestments && isInvestmentCash(entry.row)),
                         ) &&
                         buildPreview(
                           // A unique source has no batch interactions. Avoid rebuilding
@@ -1699,6 +1718,10 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                       accounts={accountOptions}
                       busy={busy}
                       excludedSheets={excludedSheets}
+                      onEnableInvestments={() => {
+                        setRecognizeInvestments(true);
+                        setMessage("已开启投资识别，疑似投资流水已按投资资金重新评估，无需重新上传文件。");
+                      }}
                       onRestore={(reason: SkippedReason, entries) => {
                         const patch = restoreSkippedEntries(reason, entries);
                         if (!Object.keys(patch).length) return;

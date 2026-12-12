@@ -141,19 +141,33 @@ describe("投资资金及基金交易", () => {
     expect(entry.reason).not.toContain("勾选‘识别投资交易流水’");
     expect(entry.status).toBe("review");
   });
-  it("关闭开关时银行投资行按普通收支导入，开启后生成资金转账", async () => {
+  it("关闭开关时银行疑似投资行默认跳过（绝不误记为普通消费），开启后立即生成资金转账", async () => {
     const document = await parseStatement(new TextEncoder().encode([
       "记账日期,货币,交易金额,联机余额,交易摘要,对手信息",
-      "2025-01-01,CNY,-100.00,900.00,申购,虚构理财有限责任公司",
+      "2025-01-01,CNY,-100.00,900.00,基金申购,虚构理财有限责任公司",
       "2025-01-02,CNY,50.00,950.00,基金赎回,虚构基金公司",
     ].join("\n")), "synthetic-bank.csv", { sourceAccount: "synthetic-card" });
     const rows = document.rows;
-    // 解析层不再因投资关键词默认跳过。
+    // 解析层不丢弃行，以便随时开启开关无需重新上传。
     expect(rows[0].parseStatus).toBe("ok");
     const mappings = Object.fromEntries(rows.map((row) => [mappingKey(row.source), "cash"]));
-    expect(buildPreview(rows, accounts, [], mappings, {}).map((entry) => [entry.status, entry.create?.activityType])).toEqual([
-      ["ready", "WITHDRAWAL"], ["ready", "DEPOSIT"],
+    // 开关关闭时：默认归入未导入（investment-off），绝不会 ready 成普通支出/收入！
+    const whenOff = buildPreview(rows, accounts, [], mappings, {});
+    expect(whenOff.map((entry) => [entry.status, entry.skip, entry.create])).toEqual([
+      ["excluded", "investment-off", undefined],
+      ["excluded", "investment-off", undefined],
     ]);
+    // 即便人工恢复，仍必须显式确认才会按普通收支入账。
+    const restoredUnconfirmed = buildPreview(rows, accounts, [], mappings, {
+      [rowKey(rows[0])]: { excluded: false },
+    });
+    expect(restoredUnconfirmed[0].status).toBe("review");
+    const restoredConfirmed = buildPreview(rows, accounts, [], mappings, {
+      [rowKey(rows[0])]: { excluded: false, confirmed: true },
+    });
+    expect(restoredConfirmed[0]).toMatchObject({ status: "ready" });
+    expect(restoredConfirmed[0].create?.activityType).toBe("WITHDRAWAL");
+    // 开启开关后立即生成双边投资资金转账。
     expect(buildPreview(rows, accounts, [], mappings, decisions(rows), [], options).map((entry) => [entry.status, entry.create?.activityType])).toEqual([
       ["ready", "TRANSFER_OUT"], ["ready", "TRANSFER_IN"],
     ]);
@@ -161,13 +175,16 @@ describe("投资资金及基金交易", () => {
     rows[0].parseStatus = "fatal";
     expect(buildPreview([rows[0]], accounts, [], mappings, {})[0]).toMatchObject({ status: "error", reason: "金额格式错误" });
   });
-  it("支付宝基金流水关闭时按普通收支处理，已关闭交易恢复后仍需确认", () => {
+  it("支付宝基金流水关闭时默认归入疑似投资未导入，恢复后需确认才按普通收支入账；已关闭交易优先", () => {
     const row = parseStatementSync(new TextEncoder().encode([HEADER, csvRow({ direction: "不计收支", description: "基金申购" })].join("\n")), "synthetic.csv").rows[0];
-    const choice = { [rowKey(row)]: { excluded: false, accountId: "cash", kind: "expense" as const } };
-    expect(buildPreview([row], accounts, [], {}, choice)[0]).toMatchObject({ status: "ready", kind: "expense" });
+    expect(buildPreview([row], accounts, [], {}, {})[0]).toMatchObject({ status: "excluded", skip: "investment-off" });
+    const restored = { [rowKey(row)]: { excluded: false, accountId: "cash", kind: "expense" as const } };
+    expect(buildPreview([row], accounts, [], {}, restored)[0]).toMatchObject({ status: "review", kind: "expense" });
+    const confirmed = { [rowKey(row)]: { excluded: false, accountId: "cash", kind: "expense" as const, confirmed: true } };
+    expect(buildPreview([row], accounts, [], {}, confirmed)[0]).toMatchObject({ status: "ready", kind: "expense" });
     row.excluded = true;
     row.source.status = "交易关闭";
-    expect(buildPreview([row], accounts, [], {}, choice)[0]).toMatchObject({ status: "review", reason: "交易已关闭或已撤销，确认无误后才会导入" });
+    expect(buildPreview([row], accounts, [], {}, restored)[0]).toMatchObject({ status: "review", reason: "交易已关闭或已撤销，确认无误后才会导入" });
   });
   it("银行资金转账双边与基金买入分别记账，手续费只计算一次", () => {
     const rows = [bank(), fund()], entries = preview(rows);

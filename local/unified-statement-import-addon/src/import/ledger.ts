@@ -360,6 +360,19 @@ export function buildPreview(
       return result("excluded", `${source.status || "交易关闭"}，未导入`, undefined, "closed");
     if (row.walletRule && row.defaultExcluded && decision.excluded !== false)
       return result("excluded", row.skipReason ?? "钱包内部划转，默认不入账", undefined, "wallet");
+    if (
+      !options.recognizeInvestments &&
+      isInvestmentCash(row) &&
+      !row.error &&
+      row.parseStatus !== "fatal" &&
+      decision.excluded !== false
+    )
+      return result(
+        "excluded",
+        "疑似投资相关流水，当前未开启“识别投资交易流水”，默认不按普通收支导入；可开启开关按投资处理",
+        undefined,
+        "investment-off",
+      );
     if (row.investmentCandidate && !investmentTreatment(row, decision))
       return result("review", "疑似投资相关流水，请选择处理方式");
     if (
@@ -462,6 +475,8 @@ export function buildPreview(
     if (amount === "0.00") return result("review", "零金额记录不提交");
     if (hardSkip && !decision.confirmed)
       return result("review", "交易已关闭或已撤销，确认无误后才会导入");
+    if (!options.recognizeInvestments && isInvestmentCash(row) && !decision.confirmed)
+      return result("review", "疑似投资流水，若确需按普通收支导入请核对确认，或开启“识别投资交易流水”");
     if (row.reviewReason && !decision.confirmed) return result("review", row.reviewReason);
     // Investment funding has its direction and both accounts configured in the
     // mapping step. Ordinary transfers still require a separate confirmation.

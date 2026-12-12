@@ -64,11 +64,11 @@ describe("钱包类白名单", () => {
     const [entry] = buildPreview([row], accounts, [], { 余额宝: "cash" }, {}, [], options);
     expect(entry).toMatchObject({ status: "excluded", skip: "wallet" });
   });
-  it("非朝朝宝银行理财仍按投资处理，快赎之外的申购不被钱包吞掉", async () => {
+  it("非朝朝宝银行理财仍按投资处理，关闭开关时归入未导入不误记消费，开启后进入投资候选", async () => {
     const rows = await cmb(["2025-01-01,CNY,-100.00,0.00,申购,民生理财有限责任公司"]);
     const mappings = { [mappingKey(rows[0].source)]: "cash" };
     const [off] = buildPreview(rows, accounts, [], mappings, {});
-    expect(off.status).not.toBe("excluded");
+    expect(off).toMatchObject({ status: "excluded", skip: "investment-off" });
     const [on] = buildPreview(rows, accounts, [], mappings, {}, [], options);
     expect(on.row.investmentCandidate).toBe(true);
   });

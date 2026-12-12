@@ -6,6 +6,7 @@ export type UserBucket = "ready" | "attention" | "skipped";
 export type SkippedReason =
   | "duplicate"
   | "closed"
+  | "investment-off"
   | "rule"
   | "transfer-default"
   | "neutral"
@@ -17,6 +18,7 @@ export type SkippedReason =
 export const skipLabels: Record<SkippedReason, string> = {
   duplicate: "已导入（重复）",
   closed: "交易已关闭",
+  "investment-off": "疑似投资（未开启投资识别）",
   rule: "规则忽略",
   "transfer-default": "转账默认跳过",
   neutral: "不计收支",
