@@ -7,7 +7,7 @@ import type { StatementRow } from "../parsers/types";
 import type { ImportRule } from "./rules";
 import type { ImportOptions } from "./investments";
 import {
-  buildPreview,
+  buildPreview, sourceKey,
   previewSignature,
   type Decisions,
   type ExistingActivity,
@@ -27,6 +27,10 @@ export interface ImportHost {
   };
 }
 export interface Submission {
+  classification?: "disabled" | "success" | "failed";
+  enriched?: boolean;
+  linked?: number;
+  skipped?: number;
   updated?: number;
   categorized?: number;
   outcome: "changed" | "empty" | "success" | "partial" | "uncertain";
@@ -36,23 +40,30 @@ export interface Submission {
   unconfirmed?: number;
 }
 
-// The confirmation view and the actual write must use the same mutations.
-// 只提交 ready 行的新增；关联更新（updates）仅由已就绪关联/认领产生，始终全部保留，
-// 避免当 preview[0] 为跳过/待确认行时丢失历史记录更新。
-export function pendingMutations(preview: PreviewRow[]) {
-  const ready = preview.filter((entry) => entry.status === "ready");
-  const seenUpdateIds = new Set<string>();
-  const updates = preview.flatMap((entry) =>
-    (entry.updates ?? []).filter((update) => {
-      if (seenUpdateIds.has(update.id)) return false;
-      seenUpdateIds.add(update.id);
-      return true;
-    }),
-  );
-  return {
-    creates: ready.flatMap((entry) => entry.creates ?? (entry.create ? [entry.create] : [])),
-    updates,
-  };
+export type BookingPlan = Required<Pick<ActivityBulkMutationRequest,"creates"|"updates">>;
+export function pendingMutations(preview: PreviewRow[]): BookingPlan {
+  const ready = preview.filter(e=>e.status==="ready");
+  const updates = new Map<string,BookingPlan["updates"][number]>();
+  for(const entry of ready) for(const patch of entry.updates ?? []) {
+    const previous = updates.get(patch.id);
+    if(previous) {
+      for (const key of Object.keys(previous) as (keyof typeof previous)[]) {
+        if(patch[key]!==undefined && JSON.stringify(previous[key])!==JSON.stringify(patch[key]))
+          throw new Error("同一历史活动有冲突的变更，请重新核对。");
+      }
+    }
+    updates.set(patch.id,{...previous,...patch});
+  }
+  return {creates: ready.flatMap(e=>e.creates ?? (e.create?[e.create]:[])),updates:[...updates.values()]};
+}
+
+export async function classify(spending:ImportHost["spending"]) {
+  try {
+    if (!spending || !await spending.isEnabled()) return {classification:"disabled" as const};
+    return {classification:"success" as const,categorized:await spending.rerunRules(true)};
+  } catch {
+    return {classification:"failed" as const};
+  }
 }
 
 export function createSubmitter(host: ImportHost) {
@@ -123,26 +134,26 @@ export function createSubmitter(host: ImportHost) {
           updated: response.updated.length,
           message: `保存未完整完成：已确认新增 ${response.created.length} 笔，错误 ${response.errors.length} 条。请核对刷新后的预览；已有账目不会被覆盖。`,
         };
-      let categorized: number | undefined;
-      if (host.spending && (response.created.length > 0 || response.updated.length > 0)) {
-        try {
-          if (await host.spending.isEnabled()) {
-            // 若策略 A 为既有银行流水补全了三方商户/分类备注，允许重跑规则覆盖旧的规则分类（人工分类永远保留）。
-            const enrichedExistingBank = updates.some((item) => item.comment !== undefined);
-            categorized = await host.spending.rerunRules(!enrichedExistingBank);
-          }
-        } catch {
-          // 自动分类为尽力而为，不影响已保存账目。
-        }
+      const classification = await classify(host.spending);
+      const linked = new Set<string>();
+      for (const entry of preview) if (entry.status==="ready") {
+        const key = sourceKey(entry.row.source);
+        if (entry.association) linked.add(JSON.stringify([key,entry.association.peerSourceKey].sort()));
+        if (entry.matchedSource) linked.add(JSON.stringify([key,entry.matchedSource].sort()));
+        if (entry.investmentLink?.peerKey) linked.add("trade:" + (entry.investmentLink.role==="funding" ?
+          entry.investmentLink.peerKey : JSON.stringify([key,(entry.create?.metadata as Record<string,{booking:{component:string}}>)?.unifiedStatementImport?.booking.component])));
       }
       return {
         outcome: "success",
         preview: refreshed,
         created: response.created.length,
         updated: response.updated.length,
-        categorized,
+        ...classification,
+        enriched: updates.some(u=>u.comment!==undefined),
+        linked: linked.size,
+        skipped: preview.filter(e=>e.status==="duplicate" || e.status==="excluded").length,
         unconfirmed,
-        message: `已新增 ${response.created.length} 笔${response.updated.length ? `，更新关联 ${response.updated.length} 笔` : ""}${categorized ? `，系统规则自动分类 ${categorized} 笔` : ""}。${unconfirmed ? `${unconfirmed} 笔待确认记录` : "重复、排除及未确认记录"}未提交，可返回预览继续处理。`,
+        message: `已新增 ${response.created.length} 笔${response.updated.length ? `，更新关联 ${response.updated.length} 笔` : ""}。${unconfirmed ? `${unconfirmed} 笔待确认记录` : "重复、排除及未确认记录"}未提交，可返回预览继续处理。`,
       };
     } finally {
       busy = false;

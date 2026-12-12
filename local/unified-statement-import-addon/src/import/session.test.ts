@@ -140,3 +140,13 @@ describe("SDK 提交", () => {
     );
   });
 });
+
+it("分类失败可单独重试，不重复保存或覆盖历史分类", async()=>{
+  const {host,reviewed}=mockHost();
+  const spending={isEnabled:async()=>true,rerunRules:vi.fn().mockRejectedValueOnce(Error("offline")).mockResolvedValue(4)};
+  const result=await createSubmitter({...host,spending})(rows,mapping,decisions,reviewed);
+  expect(result).toMatchObject({outcome:"success",classification:"failed"});
+  expect(await (await import("./session")).classify(spending)).toEqual({classification:"success",categorized:4});
+  expect(spending.rerunRules.mock.calls).toEqual([[true],[true]]);
+  expect(host.activities.saveMany).toHaveBeenCalledTimes(1);
+});

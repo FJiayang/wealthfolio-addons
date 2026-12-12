@@ -270,6 +270,22 @@ export function buildPreview(
   rules: ImportRule[] = [],
   options: ImportOptions = {},
 ): PreviewRow[] {
+  const matchesByRow = new Map(rows.map(row=>[rowKey(row),row.error ? undefined : applyRules(row.source,rules)]));
+  if (rules.length) {
+    decisions={...decisions};
+    for (const row of rows) {
+      const key=rowKey(row), rule=matchesByRow.get(key), prior=decisions[key];
+      if(!rule || rule.ignored || row.source.investment || classifyWalletSource(row.source)) continue;
+      if(rule.action || rule.investmentAccountId) decisions[key]={
+        ...prior,
+        kind:prior?.kind ?? (rule.action==="transfer" || row.transfer ? undefined:rule.action),
+        investmentTreatment:prior?.investmentTreatment ?? (!prior?.kind ? rule.action : undefined),
+        investmentAccountId:prior?.investmentAccountId ?? rule.investmentAccountId,
+      };
+    }
+  }
+  const investmentHint = (row: StatementRow) => isInvestmentCash(row) ||
+    (!row.source.investment && !row.walletRule && decisions[rowKey(row)]?.investmentTreatment==="transfer");
   rows = rows.map((row) => {
     // 钱包类资金：收益发放记为收入；划转若用户已单独建账户跟踪（如余额宝/招商银行理财/零钱通）则保留为转账/投资资金，否则默认不入账。
     const wallet = classifyWalletSource(row.source);
@@ -308,7 +324,7 @@ export function buildPreview(
         reviewReason: row.reviewReason || `检测到独立账户“${trackedWallet.name}”，请确认转账方向与实际账户` };
     }
     // 投资关键词只打标签；开关关闭时按普通收支处理，不再排除整行。
-    if (!options.recognizeInvestments || !isInvestmentCash(row) || row.error || row.excluded || row.parseStatus === "fatal" || row.parseStatus === "hardSkip") return row;
+    if (!options.recognizeInvestments || !investmentHint(row) || row.error || row.excluded || row.parseStatus === "fatal" || row.parseStatus === "hardSkip") return row;
     const treatment = investmentTreatment(row, decisions[rowKey(row)] ?? {});
     const canRestore = Boolean(treatment && !row.unsupportedReason);
     return { ...row, investmentCandidate: true,
@@ -348,9 +364,7 @@ export function buildPreview(
   const preview = rows.map((row) => {
     const { source } = row;
     const decision = decisions[rowKey(row)] ?? {};
-    const rule = row.error
-      ? { accountId: undefined, ignored: false, matched: [] }
-      : applyRules(source, rules);
+    const rule = matchesByRow.get(rowKey(row)) ?? {accountId:undefined,ignored:false,matched:[]};
     const accountId =
       decision.accountId ??
       resolveAccount(source.paymentMethod, accounts, mappings, source, rule.accountId).accountId;
@@ -373,7 +387,7 @@ export function buildPreview(
       return result("excluded", row.skipReason ?? "钱包内部划转，默认不入账", undefined, "wallet");
     if (
       !options.recognizeInvestments &&
-      isInvestmentCash(row) &&
+      investmentHint(row) &&
       !row.error &&
       row.parseStatus !== "fatal" &&
       decision.excluded !== false
@@ -486,7 +500,7 @@ export function buildPreview(
     if (amount === "0.00") return result("review", "零金额记录不提交");
     if (hardSkip && !decision.confirmed)
       return result("review", "交易已关闭或已撤销，确认无误后才会导入");
-    if (!options.recognizeInvestments && isInvestmentCash(row) && !decision.confirmed)
+    if (!options.recognizeInvestments && investmentHint(row) && !decision.confirmed)
       return result("review", "疑似投资流水，若确需按普通收支导入请核对确认，或开启“识别投资交易流水”");
     if (row.reviewReason && !decision.confirmed) return result("review", row.reviewReason);
     // Investment funding has its direction and both accounts configured in the

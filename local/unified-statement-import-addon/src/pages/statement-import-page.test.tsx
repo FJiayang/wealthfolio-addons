@@ -1009,8 +1009,8 @@ describe("shared statement wizard", () => {
       sources: [{ amount: "1234.56", originalTime: "2025/12/31 14:23" }],
     });
     expect(container.textContent).toContain("已新增 1 笔");
-    expect(ctx.api.navigation.navigate).toHaveBeenCalledWith("/activities?tab=spending");
-    expect(ctx.api.toast.success).toHaveBeenCalledWith("导入成功，分类由系统后台处理");
+    expect(ctx.api.navigation.navigate).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("继续处理");
     expect(ctx.router.setLeaveGuard).toHaveBeenLastCalledWith(false);
     expect(container.querySelector('[aria-current="step"]')).toBeNull();
     await renderPage(ctx, "zh-TW", "zh-Hant", "Asia/Taipei");
@@ -1026,6 +1026,7 @@ describe("shared statement wizard", () => {
     await click("提交确认");
     await click("导入 1 笔");
     expect(container.textContent).toContain("导入完成");
+    await click("查看收支");
     expect(container.textContent).toContain("无法打开收支页");
     expect(container.textContent).not.toContain("提交或结果核对失败");
     await click("查看收支");

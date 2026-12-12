@@ -52,7 +52,7 @@ import {
   type PreviewRow,
   type RowDecision,
 } from "../import/ledger";
-import { createSubmitter } from "../import/session";
+import { classify, createSubmitter } from "../import/session";
 import { labels, kinds } from "./statement-presentation";
 import { StatementMappingDetails } from "./statement-mapping-details";
 import { StatementFilePreview } from "./statement-file-preview";
@@ -669,11 +669,11 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
     }
   }
 
-  async function viewSpending(notify = false, investment = false) {
+  async function viewSpending(investment = false) {
     setNavigationError("");
     try {
       await ctx.router.setLeaveGuard(false);
-      if (notify) ctx.api.toast.success("导入成功，分类由系统后台处理");
+
       await ctx.api.navigation.navigate(investment ? "/activities?tab=investments" : "/activities?tab=spending");
     } catch {
       setNavigationError(investment ? "无法打开投资页，请点击“查看投资”重试。已保存的账目不会再次提交。" : "无法打开收支页，请点击“查看收支”重试。已保存的账目不会再次提交。");
@@ -698,13 +698,6 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
       setAccounts(currentAccounts);
       setActivities(currentActivities);
       setStep(result.outcome === "changed" || result.outcome === "empty" ? "preview" : "result");
-      if (
-        result.outcome === "success" &&
-        !preview.some((entry) => entry.association) &&
-        !preview.some((entry) => entry.kind === "investment") &&
-        !preview.some((entry) => entry.kind === "transferIn" || entry.kind === "transferOut")
-      )
-        await viewSpending(true);
     } catch {
       setError("提交或结果核对失败。请点击“刷新核对”重新读取账目后再提交；请勿直接重复导入。");
       setLoaded(false);
@@ -1775,12 +1768,18 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                         ? "partial"
                         : "uncertain"
                   }
-                  description={submission.message}
+                  description={[submission.message,
+                    submission.classification==="failed" ? "系统分类失败，可单独重试，已保存的活动不会重复提交。" :
+                    submission.classification==="disabled" ? "系统分类未启用。" : "",
+                    submission.enriched ? "已补充历史备注，已有分类保留。如需重新分类，请前往系统分类设置。" : ""
+                  ].join(" ")}
                   statistics={[
                     { label: "本次确认新增活动", value: n(submission.created) },
                     ...(submission.updated ? [{ label: "本次更新关联", value: n(submission.updated) }] : []),
-                    ...(submission.categorized ? [{ label: "系统规则自动分类", value: n(submission.categorized) }] : []),
-                    { label: "本次来源行数", value: n(rows.length) },
+                    {label:"本次关联组数",value:n(submission.linked ?? 0)},
+                    {label:"未导入来源行",value:n((submission.skipped ?? 0)+excludedSheets)},
+                    ...(submission.categorized !== undefined ? [{ label: "系统全局补充分类", value: n(submission.categorized) }] : []),
+                    { label: "本次来源行数", value: n(rows.length+excludedSheets) },
                     {
                       label: submission.outcome === "uncertain" ? "待确认活动" : "仍待处理来源行",
                       value: n(
@@ -1792,9 +1791,12 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                     },
                   ]}
                 >
-                  <Button disabled={busy} onClick={() => void viewSpending(false, hasInvestments)}>
-                    {hasInvestments ? "查看投资" : "查看收支"}
-                  </Button>
+                  {submission.classification==="failed" && <Button disabled={busy} onClick={async()=>{
+                    setBusy(true);
+                    try { setSubmission({...submission,...await classify(ctx.api.spending)}); } finally { setBusy(false); }
+                  }}>重试分类</Button>}
+                  <Button disabled={busy} onClick={() => void viewSpending()}>查看收支</Button>
+                  <Button variant="outline" disabled={busy} onClick={() => void viewSpending(true)}>查看投资</Button>
                   <Button
                     variant="outline"
                     onClick={() => {
@@ -1802,9 +1804,9 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
                       setMessage("");
                     }}
                   >
-                    {"返回预览"}
+                    {"继续处理（返回预览）"}
                   </Button>
-                  <Button onClick={cancel}>{"开始新导入"}</Button>
+                  <Button onClick={cancel}>{"导入其他文件"}</Button>
                 </ImportResultSummary>
               )}
               {documents.length > 0 && (
