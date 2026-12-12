@@ -32,6 +32,7 @@ export function activityDate(activity: ExistingActivity): string {
   return activity.activityDate ?? (activity.date instanceof Date ? activity.date.toISOString() : activity.date ?? "");
 }
 export interface RowDecision {
+  group?: import("./reconciliation").GroupDecision;
   identityNewFor?: string;
   // D14：投顾调仓默认跳过，用户显式选择后才导入。
   includeRebalance?: boolean;
@@ -57,6 +58,9 @@ export type Decisions = Record<string, RowDecision>;
 export const rowKey = (row: StatementRow): string => row.rowId ?? String(row.source.lineNumber);
 export type PreviewStatus = "ready" | "duplicate" | "excluded" | "review" | "error";
 export interface PreviewRow {
+  groups?: import("./reconciliation").TransactionGroup[];
+  repair?: import("./repair").Repair;
+  matchedSource?: string;
   identityConflict?: { signature: string; historicalCount: number; incomingCount: number; files: string[] };
   investmentLink?: InvestmentLink;
   association?: Association;
@@ -584,11 +588,11 @@ export function buildPreview(
 
 export function previewSignature(preview: PreviewRow[]): string {
   return JSON.stringify(
-    preview.map(({ row, accountId, status, reason, create, creates, updates }) => [
+    preview.map(({ row, accountId, status, reason, create, creates, updates, groups, repair, matchedSource }) => [
       rowKey(row),
       accountId,
       status,
-      reason,
+      reason, groups, repair, matchedSource,
       create,
       creates,
       updates,

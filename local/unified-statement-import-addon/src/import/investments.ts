@@ -1,3 +1,5 @@
+import { hold, matchGroup, businessDay } from "./reconciliation";
+import { statementParsers } from "../parsers";
 import type { Account, ActivityCreate, ActivityUpdate, AssetResolutionInput } from "@wealthfolio/addon-sdk";
 import type { DraftLeg } from "../ant-fund/import-model";
 import { isCashDividend, toImportRequest, unitPrice } from "../ant-fund/import-model";
@@ -28,8 +30,6 @@ interface Value {
 export const legKey = (leg: DraftLeg) => `${leg.activityType}:${leg.code}`;
 const value = (activity: { metadata?: unknown }): Value => (activity.metadata as Record<string, Value>)[METADATA_KEY];
 const day = (date: string) => date.slice(0, 10).replaceAll("/", "-");
-const isBank = (source: StatementSource) => !["alipay", "wechat", "jd", "mt", "ant-fund", "tiantian-fund"].includes(source.system);
-
 // 机构识别：基金侧平台标识来自文件（StatementSource.platform），银行侧对手为
 // 基金销售/管理/理财/证券公司时给出规范化的机构键，不再一律判为 undefined。
 // 已知平台使用稳定键；其余基金/券商公司按公司名兜底，便于同名机构两侧相等。
@@ -39,6 +39,8 @@ const institutionAliases: [RegExp, string][] = [
   [/招银理财|朝朝宝/, "cmb-wealth"],
 ];
 export function investmentInstitution(source: StatementSource): string | undefined {
+  const extension = statementParsers.find(p=>p.id===source.system)?.capabilities?.institution?.(source);
+  if (extension) return extension;
   const text = `${source.platform ?? ""} ${source.merchant} ${source.description} ${source.txType ?? ""}`;
   for (const [pattern, key] of institutionAliases) if (pattern.test(text)) return key;
   const company = /基金销售|基金管理|理财有限|理财股份|证券/.test(text);
@@ -47,6 +49,8 @@ export function investmentInstitution(source: StatementSource): string | undefin
 }
 export function isBrokerageFunding(source: StatementSource): boolean {
   if (source.investment) return false;
+  const capabilities = statementParsers.find(p=>p.id===source.system)?.capabilities;
+  if (capabilities?.kind==="broker" && capabilities.matchTradeAmount!==true) return true;
   const text = `${source.merchant} ${source.description} ${source.txType ?? ""}`;
   return /证券|银证转账|三方存管|存管银行/.test(text);
 }
@@ -341,7 +345,7 @@ export function investmentCandidates(node: InvestmentNode, nodes: InvestmentNode
     if (node.legacy || peer.legacy || !investmentInstitution(funding.source) ||
       investmentInstitution(funding.source) !== investmentInstitution(trade.source)) return false;
     const tradeDay = trade.source.investment?.applicationDate ?? day(trade.metadata.booking.date ?? trade.source.date);
-    const delta = (new Date(tradeDay).getTime() - new Date(day(funding.source.originalTime || funding.source.date)).getTime()) / 86_400_000;
+    const delta = (new Date(tradeDay).getTime() - new Date(businessDay(funding.source)).getTime()) / 86_400_000;
     return trade.source.investment?.applicationDate && buy ? delta === 0 : buy ? delta >= 0 && delta <= 7 : delta <= 0 && delta >= -7;
   });
 }
@@ -356,54 +360,28 @@ export function applyInvestmentLinks(preview: PreviewRow[], activities: Existing
   const updates = new Map<string, ActivityUpdate>(preview.flatMap((entry) => entry.updates ?? []).map((update) => [update.id, update]));
   const projected = activities.map((activity) => updates.has(activity.id)
     ? { ...activity, metadata: { ...activity.metadata, ...(updates.get(activity.id)!.metadata as Record<string, unknown>) } } : activity);
-  let nodes = investmentNodes(projected, preview);
+  const nodes = investmentNodes(projected, preview);
+  const owners = new Map<string,PreviewRow>();
+  for (const entry of preview) for (const update of entry.updates ?? []) owners.set(update.id,entry);
+  const counterparts = new Map(projected.filter(a=>readSources(a).length && value(a).booking.component==="counterpart")
+    .map(a=>[sourceKey(readSources(a)[0]),a]));
+  let owner: PreviewRow;
   const write = (node: InvestmentNode) => {
     if (node.create) node.create.metadata = { ...(node.create.metadata as Record<string, unknown>), [METADATA_KEY]: node.metadata };
-    else if (node.activity) updates.set(node.activity.id, patch(node));
+    else if (node.activity) { updates.set(node.activity.id, patch(node)); owners.set(node.activity.id,owner); }
     if (node.metadata.investment?.role === "funding") {
       const key = sourceKey(node.source);
-      for (const entry of preview) for (const create of entry.creates ?? []) {
+      for (const create of node.entry?.creates ?? []) {
         if (value(create)?.booking.component === "counterpart" && value(create).sources.some((source) => sourceKey(source) === key))
           Object.assign(value(create), { investment: structuredClone(node.metadata.investment), sources: node.metadata.sources });
       }
-      for (const activity of projected) {
-        const sources = readSources(activity);
-        if (sources.some((source) => sourceKey(source) === key) && value(activity).booking.component === "counterpart")
-          updates.set(activity.id, patch({ ...node, activity, metadata: { ...value(activity),
-            sources: node.metadata.sources, investment: node.metadata.investment } }));
+      const activity = counterparts.get(key);
+      if (activity) {
+        owners.set(activity.id,owner);
+        updates.set(activity.id,patch({...node,activity,metadata:{...value(activity),sources:node.metadata.sources,investment:node.metadata.investment}}));
       }
     }
   };
-  // Bank and payment exports can describe the same funding event.
-  const funding = nodes.filter((node) => node.metadata.investment?.role === "funding");
-  const evidenceChoices = new Map(funding.map((node) => [node.key, funding.filter((peer) => {
-    if (peer.key === node.key || isBank(peer.source) === isBank(node.source) || !unchanged(node) || !unchanged(peer) ||
-      node.metadata.booking.accountId !== peer.metadata.booking.accountId ||
-      node.metadata.booking.kind !== peer.metadata.booking.kind ||
-      node.metadata.investment!.investmentAccountId !== peer.metadata.investment!.investmentAccountId ||
-      node.source.currency !== peer.source.currency || compare(node.metadata.booking.amount, peer.metadata.booking.amount) !== 0 ||
-      !investmentInstitution(node.source) || investmentInstitution(node.source) !== investmentInstitution(peer.source)) return false;
-    return node.source.datePrecision === "date" || peer.source.datePrecision === "date"
-      ? day(node.source.originalTime) === day(peer.source.originalTime)
-      : Math.abs(new Date(node.source.date).getTime() - new Date(peer.source.date).getTime()) <= 300_000;
-  })]));
-  const removed = new Set<string>();
-  for (const node of funding) {
-    const peers = evidenceChoices.get(node.key)!;
-    if (removed.has(node.key) || peers.length !== 1 || evidenceChoices.get(peers[0].key)?.length !== 1) continue;
-    const peer = peers[0];
-    if (node.activity && peer.activity) continue;
-    const primary = node.activity ? node : peer.activity ? peer : isBank(node.source) ? node : peer;
-    const extra = primary === node ? peer : node;
-    if (!extra.entry || !extra.create || extra.metadata.investment?.peerKey) continue;
-    primary.metadata.sources.push(...extra.metadata.sources);
-    write(primary);
-    extra.entry.creates = (extra.entry.creates ?? []).filter((create) => !value(create).investment);
-    extra.entry.create = extra.entry.creates[0];
-    extra.entry.reason = "已补充同一投资资金的来源凭据，不重复生成转账";
-    removed.add(extra.key);
-  }
-  nodes = nodes.filter((node) => !removed.has(node.key));
   const pools = new Map<string, InvestmentNode[]>();
   const poolKey = (node: InvestmentNode) => JSON.stringify([node.metadata.investment!.investmentAccountId, node.source.currency, decimal(node.metadata.booking.amount)]);
   for (const node of nodes) {
@@ -413,17 +391,46 @@ export function applyInvestmentLinks(preview: PreviewRow[], activities: Existing
   }
   const choices = new Map(nodes.filter((node) => !node.metadata.investment!.peerKey && !node.metadata.investment!.noLink)
     .map((node) => [node.key, investmentCandidates(node, pools.get(poolKey(node))!)]));
-  for (const node of nodes) {
-    const decision = node.entry ? decisions[rowKey(node.entry.row)] : undefined;
-    if (node.metadata.investment!.peerKey || node.metadata.investment!.noLink) continue;
-    const candidates = decision?.investmentPeerKey
-      ? investmentCandidates(node, nodes, false).filter((peer) => peer.key === decision.investmentPeerKey)
-      : choices.get(node.key) ?? [];
-    if (candidates.length !== 1) continue;
-    const peer = candidates[0];
-    if (!decision?.investmentPeerKey && choices.get(peer.key)?.length !== 1) continue;
-    if (!node.entry && !peer.entry) continue;
-    if (peer.metadata.investment!.peerKey) continue;
+  const describe = (n:InvestmentNode) => ({key:n.key,source:n.source,amount:n.metadata.booking.amount,
+    accountId:n.metadata.booking.accountId,historical:!!n.activity});
+  const nodesByManual = new Map<string,InvestmentNode>();
+  for(const trade of nodes) {
+    const key=trade.entry && decisions[rowKey(trade.entry.row)]?.investmentPeerKey;
+    if(key && trade.metadata.investment?.role==="trade" && investmentCandidates(trade,nodes,false).some(n=>n.key===key))
+      nodesByManual.set(key,trade);
+  }
+  const matches = nodes.flatMap(node=>{
+    if (node.metadata.investment?.role!=="funding" || node.metadata.investment.peerKey || node.metadata.investment.noLink) return [];
+    const candidates = choices.get(node.key) ?? [];
+    const decision = node.entry && decisions[rowKey(node.entry.row)];
+    const manual = decision?.investmentPeerKey
+      ? investmentCandidates(node,nodes,false).find(n=>n.key===decision.investmentPeerKey)
+      : nodesByManual.get(node.key);
+    if (!manual && !candidates.length) return [];
+    if (!node.entry && !manual?.entry && !candidates.some(n=>n.entry)) return [];
+    const group = matchGroup("trade",describe(node),candidates.map(peer=>({...describe(peer),strength:1,reason:"同机构、同金额，请确认对应买卖"})));
+    const action = decisions[group.id]?.group;
+    const selected = manual ?? (action?.action==="pair" ? candidates.find(c=>c.key===action.peer) :
+      !action && candidates.length===1 && choices.get(candidates[0].key)?.length===1 ? candidates[0] : undefined);
+    return [{node,candidates,group,action,selected}];
+  });
+  const taken = new Map<string,number>();
+  for (const {selected} of matches) if (selected) taken.set(selected.key,(taken.get(selected.key)??0)+1);
+  for (const {node,candidates,group,action,selected} of matches) {
+    if (action?.action==="independent") {
+      if(node.create) node.metadata.investment!.noLink=true;
+      continue;
+    }
+    if(!selected || taken.get(selected.key)!>1) {
+      for(const n of [node,...candidates.filter(c=>taken.get(c.key)!==1)]) {
+        if(n.entry && !n.activity) hold(n.entry,group,decisions,"多笔投资候选，请选择对应买卖或独立记账");
+      }
+      continue;
+    }
+    const peer=selected;
+    const target = node.entry ?? peer.entry;
+    if (!target || !["ready","duplicate"].includes(target.status) || peer.metadata.investment!.peerKey) continue;
+    owner=target;
     node.metadata.investment!.peerKey = peer.key; peer.metadata.investment!.peerKey = node.key;
     write(node); write(peer);
   }
@@ -437,12 +444,11 @@ export function applyInvestmentLinks(preview: PreviewRow[], activities: Existing
   }
   if (updates.size) {
     for (const entry of preview) entry.updates = [];
-    const host = preview.find((entry) => entry.status === "ready") ??
-      preview.find((entry) => entry.status === "duplicate") ??
-      preview[0];
-    host.updates = [...updates.values()];
-    if (!preview.some((entry) => entry.status === "ready") && host.status === "duplicate") {
-      host.status = "ready"; host.reason = "更新投资来源及关联关系";
+    for(const [id,patch] of updates) {
+      const entry=owners.get(id);
+      if(!entry) continue;
+      if(entry.status==="duplicate") { entry.status="ready";entry.reason="更新投资来源及关联关系"; }
+      if(entry.status==="ready") (entry.updates ??= []).push(patch);
     }
   }
   return preview;
