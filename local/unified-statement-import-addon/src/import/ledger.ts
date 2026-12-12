@@ -237,12 +237,20 @@ function baseCompositeKey(source: StatementSource): string {
 export type HistoryIndex = ReturnType<typeof indexHistoricalActivities>;
 export function indexHistoricalActivities(activities: ExistingActivity[]) {
   const legacy = new Map<string, ExistingActivity[]>();
+  const byAmount = new Map<string,ExistingActivity[]>();
   const existing = new Map<string, { id: string; source: StatementSource; component: string; activity: ExistingActivity }[]>();
   const historicalGroups = new Map<string, Map<string, StatementSource>>();
   for (const activity of activities) {
     if (!activity.metadata?.[METADATA_KEY]) {
       const order = legacyOrder(activity);
       if (order) legacy.set(order, [...(legacy.get(order) ?? []), activity]);
+    }
+    const stored=activity.metadata?.[METADATA_KEY] as {association?:{originalAmount?:string};booking?:{amount?:string}}|undefined;
+    const amount=stored?.association?.originalAmount ?? stored?.booking?.amount;
+    if(amount) {
+      const bucket=decimal(amount);
+      if(!byAmount.has(bucket)) byAmount.set(bucket,[]);
+      byAmount.get(bucket)!.push(activity);
     }
     for (const source of readSources(activity)) {
       const key = sourceKey(source);
@@ -258,7 +266,7 @@ export function indexHistoricalActivities(activities: ExistingActivity[]) {
       }
     }
   }
-  return { existing, historicalGroups, legacy };
+  return { existing, historicalGroups, legacy, byAmount };
 }
 
 export function buildPreview(

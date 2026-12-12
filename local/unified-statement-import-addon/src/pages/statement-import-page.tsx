@@ -1,3 +1,4 @@
+import { previewEvaluator } from "../import/preview-cache";
 import { MatchReview } from "./statement-match-review";
 import { executeRepairs, finishRepair, pendingPairs } from "../import/repair";
 import { indexHistoricalActivities } from "../import/ledger";
@@ -275,10 +276,12 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
     try { return indexHistoricalActivities(activities); } catch { return undefined; }
   },[activities]);
   const unfinished = useMemo(()=>pendingPairs(activities),[activities]);
+  const evaluate = useMemo(()=>previewEvaluator(rows,accounts,activities,effectiveMappings,rules,{...importOptions,history}),
+    [rows,accounts,activities,effectiveMappings,rules,importOptions,history]);
   const evaluated = useMemo(() => {
     try {
       return {
-        preview: buildPreview(rows, accounts, activities, effectiveMappings, decisions, rules, {...importOptions,history}),
+        preview: evaluate(decisions),
         error: "",
       };
     } catch (cause) {
@@ -287,7 +290,7 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
         error: cause instanceof Error ? cause.message : "来源信息无法读取。",
       };
     }
-  }, [rows, accounts, activities, effectiveMappings, decisions, rules, importOptions, history]);
+  }, [evaluate,decisions]);
   const preview = evaluated.preview;
   const counts = Object.fromEntries(
     Object.keys(labels).map((status) => [
@@ -295,55 +298,37 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
       preview.filter((entry) => entry.status === status).length,
     ]),
   );
-  const paymentMethods = [
-    ...new Set(rows.filter((row) => !row.excluded).map((row) => mappingKey(row.source))),
-  ];
-  const methodSource = (method: string) =>
-    rows.find((row) => mappingKey(row.source) === method)!.source;
+  const methodRows = useMemo(()=>{
+    const result=new Map<string,typeof rows>();
+    for(const row of rows) if(!row.excluded) {
+      const key=mappingKey(row.source);
+      if(!result.has(key)) result.set(key,[]);
+      result.get(key)!.push(row);
+    }
+    return result;
+  },[rows]);
+  const paymentMethods=[...methodRows.keys()];
+  const methodSource=(key:string)=>methodRows.get(key)![0].source;
   const methodLabel = (method: string) => {
     const source = methodSource(method);
     return source.system === "alipay"
       ? source.paymentMethod
       : `${source.paymentMethod || "未提供付款方式"} · ${getStatementParser(source.system).displayName} · ${source.sourceAccount || source.accountHint || "来源账户未提供"}`;
   };
-  const accountResolutions = new Map(
-    paymentMethods.map((method) => {
-      const source = methodSource(method);
-      const ruleAccounts = new Set(
-        rows
-          .filter((row) => mappingKey(row.source) === method && !row.error)
-          .map((row) => applyRules(row.source, rules).accountId)
-          .filter(Boolean),
-      );
-      return [
-        method,
-        resolveAccount(
-          source.paymentMethod,
-          accounts,
-          effectiveMappings,
-          source,
-          ruleAccounts.size === 1 ? [...ruleAccounts][0] : undefined,
-        ),
-      ];
-    }),
-  );
-  const activeMethods = paymentMethods.filter((method) =>
-    preview.some(
-      (entry) =>
-        mappingKey(entry.row.source) === method &&
-        entry.status !== "excluded" &&
-        entry.status !== "duplicate",
-    ),
-  );
-  const unresolvedMethods = activeMethods.filter((method) =>
-    preview.some(
-      (entry) =>
-        mappingKey(entry.row.source) === method &&
-        entry.status !== "excluded" &&
-        entry.status !== "duplicate" &&
-        !entry.accountId,
-    ),
-  );
+  const accountResolutions = useMemo(()=>new Map([...methodRows].map(([method,items])=>{
+    const source=items[0].source;
+    const ids=new Set(items.filter(r=>!r.error).map(r=>applyRules(r.source,rules).accountId).filter(Boolean));
+    return [method,resolveAccount(source.paymentMethod,accounts,effectiveMappings,source,ids.size===1?[...ids][0]:undefined)];
+  })),[methodRows,accounts,effectiveMappings,rules]);
+  const {activeMethods,unresolvedMethods}=useMemo(()=>{
+    const active=new Set<string>(), missing=new Set<string>();
+    for(const entry of preview) if(entry.status!=="excluded" && entry.status!=="duplicate") {
+      const key=mappingKey(entry.row.source);
+      active.add(key);
+      if(!entry.accountId) missing.add(key);
+    }
+    return {activeMethods:[...methodRows.keys()].filter(k=>active.has(k)),unresolvedMethods:[...methodRows.keys()].filter(k=>missing.has(k))};
+  },[methodRows,preview]);
   const blockedCount = (counts.review ?? 0) + (counts.error ?? 0);
   const buckets = bucketCounts(preview);
   const skippedCount = buckets.skipped;
