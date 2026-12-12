@@ -1,13 +1,14 @@
 import type { Account, ActivityCreate, ActivityUpdate, AssetResolutionInput } from "@wealthfolio/addon-sdk";
 import type { DraftLeg } from "../ant-fund/import-model";
 import { isCashDividend, toImportRequest, unitPrice } from "../ant-fund/import-model";
-import { compare } from "../parsers/decimal";
+import { compare, decimal } from "../parsers/decimal";
 import type { StatementRow, StatementSource } from "../parsers/types";
-import { METADATA_KEY, activityDate, readSources, rowKey, sourceKey, sourcesConflict, type Decisions, type ExistingActivity, type PreviewRow, type RowDecision } from "./ledger";
+import { indexHistoricalActivities, type HistoryIndex, METADATA_KEY, activityDate, readSources, rowKey, sourceKey, sourcesConflict, type Decisions, type ExistingActivity, type PreviewRow, type RowDecision } from "./ledger";
 import { classifyWalletSource } from "./wallet";
 
 export const INVESTMENT_MAPPING_KEY = "investment-account-mappings-v1";
 export interface ImportOptions {
+  history?: HistoryIndex;
   recognizeInvestments?: boolean;
   investmentMappings?: Record<string, string>;
 }
@@ -127,7 +128,7 @@ export function legacyOrder(activity: ExistingActivity) {
   return /(?:Ant Fund order\s*[:：]|订单号\s*[:：])\s*(\d+)/i.exec(activity.notes ?? activity.comment ?? "")?.[1];
 }
 
-export function fundPreview(row: StatementRow, accountId: string, accounts: Account[], activities: ExistingActivity[], decision: RowDecision): PreviewRow {
+export function fundPreview(row: StatementRow, accountId: string, accounts: Account[], activities: ExistingActivity[], decision: RowDecision, index = indexHistoricalActivities(activities)): PreviewRow {
   const transaction = row.source.investment!;
   const legs = decision.fundLegs ?? transaction.legs;
   const result = (status: PreviewRow["status"], reason: string, creates: ActivityCreate[] = [], updates: ActivityUpdate[] = []): PreviewRow =>
@@ -143,16 +144,16 @@ export function fundPreview(row: StatementRow, accountId: string, accounts: Acco
   const creates: ActivityCreate[] = [], updates: ActivityUpdate[] = [];
   for (const leg of legs) {
     const component = `trade:${legKey(leg)}`;
-    const stored = activities.filter((activity) => readSources(activity).some((source) => sourceKey(source) === sourceKey(row.source)) && value(activity).booking.component === component);
+    const stored = (index.existing.get(sourceKey(row.source)) ?? []).filter(m => m.component === component).map(m => m.activity);
     if (stored.length > 1) return result("error", "基金订单已对应多笔活动，请核对");
     if (stored.some((activity) => readSources(activity).some((source) => sourceKey(source) === sourceKey(row.source) && sourcesConflict(source, row.source))))
       return result("error", "基金订单来源内容冲突，不覆盖已有交易");
     if (stored.length) continue;
-    const legacy = activities.filter((activity) => !activity.metadata?.[METADATA_KEY] && legacyOrder(activity) === transaction.orderId &&
+    const prior = index.legacy.get(transaction.orderId) ?? [];
+    const legacy = prior.filter((activity) =>
       sameTrade(activity, leg, accountId, "CNY") &&
       (activity.assetId === decision.fundAssets?.[legKey(leg)]?.id || activity.assetSymbol === leg.code));
-    if (!legacy.length && activities.some((activity) => !activity.metadata?.[METADATA_KEY] &&
-      legacyOrder(activity) === transaction.orderId && (activity.activityTypeOverride ?? activity.activityType) === leg.activityType))
+    if (!legacy.length && prior.some((activity) => (activity.activityTypeOverride ?? activity.activityType) === leg.activityType))
       return result("review", "旧基金订单的账户、资产或经济字段与来源不一致，请人工核对或跳过；不会重复创建");
     if (legacy.length > 1) return result("review", "发现多笔旧基金交易，请先核对历史重复");
     const asset = decision.fundAssets?.[legKey(leg)];
@@ -270,6 +271,8 @@ function unchanged(node: InvestmentNode): boolean {
 }
 export function investmentNodes(activities: ExistingActivity[], preview: PreviewRow[] = []): InvestmentNode[] {
   const nodes: InvestmentNode[] = [];
+  const index = indexHistoricalActivities(activities);
+  const entries = new Map(preview.map(e => [sourceKey(e.row.source), e]));
   for (const activity of activities) {
     const sources = readSources(activity);
     if (!sources.length) {
@@ -279,7 +282,7 @@ export function investmentNodes(activities: ExistingActivity[], preview: Preview
       const leg: DraftLeg = { activityType: activity.activityType as DraftLeg["activityType"], code: activity.assetSymbol!,
         name: activity.assetSymbol!, date: day(activityDate(activity)), amount: String(activity.amount), quantity: String(activity.quantity),
         fee: String(activity.fee ?? "0"), tax: String(activity.tax ?? "0"), unitPrice: activity.unitPrice == null ? undefined : String(activity.unitPrice) };
-      const conversion = activities.filter((peer) => legacyOrder(peer) === orderId).length > 1;
+      const conversion = (index.legacy.get(orderId)?.length ?? 0) > 1;
       const source: StatementSource = { system: "ant-fund", recordId: orderId, merchantOrderId: orderId,
         accountHint: "", fileName: "已保存基金交易（待人工确认来源）", lineNumber: 0,
         originalTime: leg.date, date: activityDate(activity), amount: leg.amount, currency: "CNY", paymentMethod: "",
@@ -298,10 +301,9 @@ export function investmentNodes(activities: ExistingActivity[], preview: Preview
     if (!["trade", "funding"].includes(metadata.investment.role) || typeof metadata.investment.investmentAccountId !== "string")
       throw new Error("投资关联来源不完整，请核对已有活动");
     nodes.push({ key: JSON.stringify([sourceKey(sources[0]), metadata.booking.component]), source: sources[0], metadata: structuredClone(metadata), activity,
-      entry: preview.find((entry) => sources.some((source) => sourceKey(source) === sourceKey(entry.row.source))) });
+      entry: sources.map(source => entries.get(sourceKey(source))).find(Boolean) });
     if (metadata.investment.role === "funding") {
-      const counterpart = activities.find((peer) => readSources(peer).some((source) => sourceKey(source) === sourceKey(sources[0])) &&
-        value(peer).booking.component === "counterpart");
+      const counterpart = index.existing.get(sourceKey(sources[0]))?.find(m => m.component === "counterpart")?.activity;
       nodes[nodes.length - 1].changed = !counterpart ||
         counterpart.accountId !== metadata.investment.investmentAccountId || counterpart.currency !== activity.currency ||
         counterpart.amount == null || activity.amount == null || compare(String(counterpart.amount), String(activity.amount)) !== 0 ||
@@ -402,8 +404,15 @@ export function applyInvestmentLinks(preview: PreviewRow[], activities: Existing
     removed.add(extra.key);
   }
   nodes = nodes.filter((node) => !removed.has(node.key));
+  const pools = new Map<string, InvestmentNode[]>();
+  const poolKey = (node: InvestmentNode) => JSON.stringify([node.metadata.investment!.investmentAccountId, node.source.currency, decimal(node.metadata.booking.amount)]);
+  for (const node of nodes) {
+    const key = poolKey(node);
+    if (!pools.has(key)) pools.set(key, []);
+    pools.get(key)!.push(node);
+  }
   const choices = new Map(nodes.filter((node) => !node.metadata.investment!.peerKey && !node.metadata.investment!.noLink)
-    .map((node) => [node.key, investmentCandidates(node, nodes)]));
+    .map((node) => [node.key, investmentCandidates(node, pools.get(poolKey(node))!)]));
   for (const node of nodes) {
     const decision = node.entry ? decisions[rowKey(node.entry.row)] : undefined;
     if (node.metadata.investment!.peerKey || node.metadata.investment!.noLink) continue;
@@ -418,8 +427,9 @@ export function applyInvestmentLinks(preview: PreviewRow[], activities: Existing
     node.metadata.investment!.peerKey = peer.key; peer.metadata.investment!.peerKey = node.key;
     write(node); write(peer);
   }
+  const byEntry = new Map(nodes.map(node => [node.entry, node]));
   for (const entry of preview) {
-    const node = nodes.find((node) => node.entry === entry || readSources(node.activity ?? { id: "", metadata: undefined }).some((source) => sourceKey(source) === sourceKey(entry.row.source)));
+    const node = byEntry.get(entry);
     if (!node) continue;
     entry.investmentLink = node.metadata.investment;
     if (node.metadata.investment?.peerKey) entry.reason += "；已关联投资资金与买卖";

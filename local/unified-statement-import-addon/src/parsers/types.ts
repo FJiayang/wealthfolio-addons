@@ -76,6 +76,15 @@ export interface StatementRow {
 }
 
 export interface StatementParser {
+  capabilities?: {
+    kind: "payment" | "bank" | "fund" | "broker";
+    trades?: boolean;
+    funding?: boolean;
+    cashAccount?: boolean;
+    matchTradeAmount?: boolean;
+    institution?: (source: StatementSource) => string | undefined;
+    evidence?: (source: StatementSource, peer: StatementSource) => string | undefined;
+  };
   variants?: readonly { id: string; label: string }[];
   previewColumns: readonly { field: keyof StatementSource; label: string }[];
   categoryLabel?: string;

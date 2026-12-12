@@ -72,7 +72,7 @@ export function createSubmitter(host: ImportHost) {
         host.accounts.getAll(),
         host.activities.getAll(),
       ]);
-      const preview = buildPreview(rows, accounts, activities, mappings, decisions, rules, options);
+      const preview = buildPreview(rows, accounts, activities, mappings, decisions, rules, { ...options, history: undefined });
       if (previewSignature(preview) !== previewSignature(reviewed))
         return {
           outcome: "changed",
@@ -96,7 +96,7 @@ export function createSubmitter(host: ImportHost) {
           mappings,
           decisions,
           rules,
-          options,
+          { ...options, history: undefined },
         );
         return {
           outcome: "uncertain",
@@ -113,7 +113,7 @@ export function createSubmitter(host: ImportHost) {
         mappings,
         decisions,
         rules,
-        options,
+        { ...options, history: undefined },
       );
       if (response.errors.length || response.created.length !== creates.length || response.updated.length !== updates.length)
         return {

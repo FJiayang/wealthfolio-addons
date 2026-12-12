@@ -71,7 +71,8 @@ export function groupSkipped(preview: PreviewRow[]): SkipGroup[] {
   const groups = new Map<SkippedReason, PreviewRow[]>();
   for (const entry of skippedEntries(preview)) {
     const reason = skipReasonOf(entry)!;
-    groups.set(reason, [...(groups.get(reason) ?? []), entry]);
+    if (!groups.has(reason)) groups.set(reason, []);
+    groups.get(reason)!.push(entry);
   }
   return [...groups].map(([reason, entries]) => {
     const byCurrency = new Map<string, string>();

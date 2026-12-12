@@ -1,6 +1,6 @@
 import type { Account, Activity, ActivityCreate, ActivityUpdate, AssetResolutionInput } from "@wealthfolio/addon-sdk";
 import type { DraftLeg } from "../ant-fund/import-model";
-import { addFundingCounterpart, applyInvestmentLinks, fundPreview, investmentCashKind, isInvestmentCash, investmentTreatment, type InvestmentTreatment, type ImportOptions, type InvestmentLink } from "./investments";
+import { legacyOrder, addFundingCounterpart, applyInvestmentLinks, fundPreview, investmentCashKind, isInvestmentCash, investmentTreatment, type InvestmentTreatment, type ImportOptions, type InvestmentLink } from "./investments";
 import { applyAssociations, type Association } from "./associations";
 import { normalizeAmount } from "../parsers/csv";
 import {
@@ -25,7 +25,7 @@ export type ExistingActivity = Pick<Activity, "id" | "metadata"> &
     Pick<
       Activity,
       "accountId" | "activityType" | "activityTypeOverride" | "amount" | "currency" | "activityDate" |
-      "assetId" | "quantity" | "unitPrice" | "fee" | "tax" | "notes" | "sourceGroupId"
+      "isUserModified" | "status" | "needsReview" | "assetId" | "quantity" | "unitPrice" | "fee" | "tax" | "notes" | "sourceGroupId"
     >
   > & { assetSymbol?: string; comment?: string | null; subtype?: string | null; date?: string | Date };
 export function activityDate(activity: ExistingActivity): string {
@@ -230,10 +230,16 @@ function baseCompositeKey(source: StatementSource): string {
     : "";
 }
 
-function indexHistoricalActivities(activities: ExistingActivity[]) {
+export type HistoryIndex = ReturnType<typeof indexHistoricalActivities>;
+export function indexHistoricalActivities(activities: ExistingActivity[]) {
+  const legacy = new Map<string, ExistingActivity[]>();
   const existing = new Map<string, { id: string; source: StatementSource; component: string; activity: ExistingActivity }[]>();
   const historicalGroups = new Map<string, Map<string, StatementSource>>();
   for (const activity of activities) {
+    if (!activity.metadata?.[METADATA_KEY]) {
+      const order = legacyOrder(activity);
+      if (order) legacy.set(order, [...(legacy.get(order) ?? []), activity]);
+    }
     for (const source of readSources(activity)) {
       const key = sourceKey(source);
       const metadata = activity.metadata?.[METADATA_KEY] as { booking?: { component?: string } };
@@ -248,7 +254,7 @@ function indexHistoricalActivities(activities: ExistingActivity[]) {
       }
     }
   }
-  return { existing, historicalGroups };
+  return { existing, historicalGroups, legacy };
 }
 
 export function buildPreview(
@@ -308,7 +314,8 @@ export function buildPreview(
       kind: treatment === "transfer" ? investmentCashKind(row) : treatment ?? undefined };
   });
   const accountsById = new Map(accounts.map((account) => [account.id, account]));
-  const { existing, historicalGroups } = indexHistoricalActivities(activities);
+  const index = options.history ?? indexHistoricalActivities(activities);
+  const { existing, historicalGroups } = index;
   const baseKey = baseCompositeKey;
   // A previously resolved one-row excerpt must keep the occurrence identity on
   // re-import, even though that excerpt does not itself contain a collision.
@@ -390,7 +397,7 @@ export function buildPreview(
       if (batch.get(sourceKey(source))?.some((other) => sourcesConflict(source, other)))
         return result("error", "同批基金订单来源内容冲突，请核对");
       if (seen.has(sourceKey(source))) return result("duplicate", "本批次已有相同基金订单");
-      const investment = fundPreview(row, accountId, accounts, activities, decision);
+      const investment = fundPreview(row, accountId, accounts, activities, decision, index);
       if (investment.status === "ready") seen.add(sourceKey(source));
       return investment;
     }
