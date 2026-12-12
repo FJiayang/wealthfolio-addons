@@ -521,7 +521,9 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
     const errors: string[] = [];
     const parsedFiles: StatementDocument[]=[];
     try {
-      for (const nextFile of files) {
+      for (let start=0;start<files.length;start+=2) {
+        await Promise.all(files.slice(start,start+2).map(async (nextFile,index)=>{
+
         const fileId = String(++uploadSequence.current);
         let bytes = new Uint8Array();
         try {
@@ -539,11 +541,11 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
             throw new Error(`${nextFile.name}：文件与所选流水渠道不符，请核对账单格式。`);
           fileBytes.current.set(parsed.fileId!, bytes);
           fileOptions.current.set(parsed.fileId!, { password: password || undefined, currency: currency || undefined });
-          parsedFiles.push(parsed);
+          parsedFiles[start+index]=parsed;
         } catch (cause) {
           if (cause instanceof PdfPasswordError) {
             setPendingPasswordFiles((current) => [
-              ...current.filter((item) => item.file.name !== nextFile.name),
+              ...current,
               {
                 id: fileId,
                 file: nextFile,
@@ -560,11 +562,13 @@ export function StatementImportPage({ ctx }: { ctx: AddonContext }) {
             errors.push(cause instanceof Error ? cause.message : `${nextFile.name}：账单读取失败。`);
           }
         }
+        }));
       }
-      if(parsedFiles.length) {
+      const successful=parsedFiles.filter(Boolean);
+      if(successful.length) {
         setRawText("");
-        setDocuments(current=>[...current,...parsedFiles]);
-        setStatement(parsedFiles.at(-1)!);
+        setDocuments(current=>[...current,...successful]);
+        setStatement(successful.at(-1)!);
       }
       setSourceAccount("");
       setPassword("");

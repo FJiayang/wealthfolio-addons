@@ -11,6 +11,7 @@
     "type-check": "tsc --noEmit",
     "test": "vitest run --exclude '**/package.test.ts'",
     "test:package": "vitest run src/package.test.ts",
+    "test:isolated": "node scripts/verify-isolated.mjs",
     "test:browser": "node scripts/verify-browser.mjs",
     "test:demo": "STATEMENT_DEMO_TESTS=1 vitest run src/demo.test.ts",
     "bundle": "pnpm build && node scripts/package.mjs"

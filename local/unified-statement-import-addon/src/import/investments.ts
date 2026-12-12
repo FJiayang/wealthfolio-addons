@@ -383,14 +383,14 @@ export function applyInvestmentLinks(preview: PreviewRow[], activities: Existing
     }
   };
   const pools = new Map<string, InvestmentNode[]>();
-  const poolKey = (node: InvestmentNode) => JSON.stringify([node.metadata.investment!.investmentAccountId, node.source.currency, decimal(node.metadata.booking.amount)]);
+  const poolKey = (node: InvestmentNode, role=node.metadata.investment!.role) => JSON.stringify([node.metadata.investment!.investmentAccountId, node.source.currency, decimal(node.metadata.booking.amount), role]);
   for (const node of nodes) {
     const key = poolKey(node);
     if (!pools.has(key)) pools.set(key, []);
     pools.get(key)!.push(node);
   }
   const choices = new Map(nodes.filter((node) => !node.metadata.investment!.peerKey && !node.metadata.investment!.noLink)
-    .map((node) => [node.key, investmentCandidates(node, pools.get(poolKey(node))!)]));
+    .map((node) => [node.key, investmentCandidates(node, pools.get(poolKey(node,node.metadata.investment!.role==="trade"?"funding":"trade")) ?? [])]));
   const describe = (n:InvestmentNode) => ({key:n.key,source:n.source,amount:n.metadata.booking.amount,
     accountId:n.metadata.booking.accountId,historical:!!n.activity});
   const nodesByManual = new Map<string,InvestmentNode>();
@@ -433,6 +433,11 @@ export function applyInvestmentLinks(preview: PreviewRow[], activities: Existing
     owner=target;
     node.metadata.investment!.peerKey = peer.key; peer.metadata.investment!.peerKey = node.key;
     write(node); write(peer);
+  }
+  const blocked = new Map(preview.filter(e=>e.groups?.length && e.status!=="ready").map(e=>[sourceKey(e.row.source),e]));
+  for (const entry of preview) if(entry.matchedSource) {
+    const primary=blocked.get(entry.matchedSource);
+    if(primary) for(const g of primary.groups!) hold(entry,g,decisions,primary.reason);
   }
   const byEntry = new Map(nodes.map(node => [node.entry, node]));
   for (const entry of preview) {

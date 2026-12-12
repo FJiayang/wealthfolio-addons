@@ -143,7 +143,7 @@ export function StatementInvestmentFunding({ preview, decisions, accounts, activ
   const fundingGroups = new Map<string, PreviewRow[]>();
   for (const entry of preview.filter((entry) => entry.row.investmentCandidate && !["excluded", "duplicate"].includes(entry.status))) {
     const source = entry.row.source;
-    const key = JSON.stringify([source.system, source.sourceAccount || source.accountHint, source.merchant.normalize("NFKC").trim() || rowKey(entry.row), source.currency]);
+    const key = JSON.stringify([source.system, source.sourceAccount || source.accountHint, entry.accountId, source.merchant.normalize("NFKC").trim() || rowKey(entry.row), source.currency]);
     const group = fundingGroups.get(key) ?? [];
     group.push(entry);
     fundingGroups.set(key, group);

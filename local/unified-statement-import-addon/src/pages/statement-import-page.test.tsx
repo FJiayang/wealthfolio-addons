@@ -1277,3 +1277,27 @@ describe("shared statement wizard", () => {
     ]);
   });
 });
+
+it("跨页选择只接受互不占用的推荐，可撤销并保留待确认组",async()=>{
+  const {MatchReview}=await import("./statement-match-review");
+  const rows=(await parseStatement(new TextEncoder().encode([HEADER,csvRow()].join("\n")),"check.csv")).rows;
+  const subject={source:rows[0].source,accountId:"cash",amount:"12.30",key:"p",historical:false};
+  const preview=Array.from({length:12},(_,i)=>({
+    row:rows[0],status:"review" as const,reason:"多笔",amount:"12.30",accountId:"cash",
+    groups:[{id:"g"+i,kind:"payment" as const,subject:{...subject,key:"p"+i},
+      candidates:[{...subject,key:"b"+Math.min(i,10),strength:2,reason:"同日同渠道"}],
+      recommended:"b"+Math.min(i,10)}]
+  }));
+  const apply=vi.fn();
+  await act(async()=>root.render(<MatchReview accounts={[account()]} preview={preview}
+    decisions={{}} busy={false} onDecide={apply} onRepair={vi.fn()}/>));
+  await click("选择全部筛选结果");
+  await click("下一页");
+  await click("接受推荐（10）");
+  expect(container.textContent).toContain("已排除 2 组");
+  await click("确认接受推荐");
+  expect(Object.keys(apply.mock.calls[0][0])).toHaveLength(10);
+  expect(apply.mock.calls[0][0].g9.group.peer).toBe("b9");
+  await click("撤销上次操作");
+  expect(apply.mock.calls[1][0].g9).toEqual({});
+});

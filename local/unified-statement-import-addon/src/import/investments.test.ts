@@ -388,3 +388,10 @@ it("修正不覆盖人工编辑，配对失败重试时不重新创建活动", a
   await expect(executeRepairs(h.api,[proposal])).rejects.toThrow();
   expect(h.stored).toHaveLength(2);
 });
+
+it("规则可指定资金划转及投资账户，保持投资关闭保护",()=>{
+  const cash=shortcut()[1], map={[mappingKey(cash.source)]:"cash"};
+  const rules=[{id:"fund",name:"基金划转",enabled:true,priority:1,ignore:false,conditions:[],matchMode:"all" as const,action:"transfer" as const,investmentAccountId:"fund"}];
+  expect(buildPreview([cash],accounts,[],map,{},rules)[0].skip).toBe("investment-off");
+  expect(buildPreview([cash],accounts,[],map,{},rules,options)[0].creates?.map(c=>c.accountId)).toEqual(["cash","fund"]);
+});

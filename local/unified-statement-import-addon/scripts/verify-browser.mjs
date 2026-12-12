@@ -163,7 +163,7 @@ try {
     await page.screenshot({ path: join(installation, `review-dark-${direction}.png`) });
     await frame.getByRole("button", { name: "提交确认", exact: true }).click();
     await frame.getByRole("button", { name: "导入 1 笔", exact: true }).click();
-    await expect(page).toHaveURL(/activities\?tab=spending/);
+    await expect(frame.getByText("导入完成", { exact: true })).toBeVisible();
     await page.close();
   }
   const saved = (
