@@ -3,17 +3,21 @@
 本地插件，适用于 Wealthfolio
 3.12.0 及以上。支持支付宝、微信、银行及记账平台账单，不属于官方插件目录。全部解析和账目处理在本机完成，无网络权限。网页导出缺少订单号时只能预览，不能提交。
 
-## 0.4.4 支持格式
+## 0.5.0 支持格式
 
 | 渠道 | 导出结构 |
 | --- | --- |
 | 支付宝 | 交易明细、网页查询、电子客户回单 CSV |
 | 微信 | CSV / XLSX（含长单号、尾空列、退款及中性流水） |
+| 蚂蚁基金、天天基金 | 基金交易对账单 PDF |
 | 招商银行 | 借记表格／PDF、信用卡年月对账单 |
 | 浦发、中信 | 交易流水号／顺序号借记明细；记账金额／结算金额信用卡 |
 | 工商银行 | 借记 v1/v2、借记 PDF、信用卡；按实际表头选择列 |
 | 建设、中国、农业、交通、广发、兴业银行 | 对应借记／信用卡结构；广发仅接现成转换 CSV，不解析 PDF |
-| 民生、微众 | 民生借记 PDF／信用卡 CSV；微众借记 PDF |\n| 汇丰香港、BMO、TD | 汇丰借记／信用卡 CSV、BMO 借记／信用卡 CSV、TD 无表头 CSV |\n| 中国银行 PDF | 借记流水、按币种分区的信用卡明细 |\n| 京东、美团、随手记 | 支付账单、App／网页分表／随手云；随手记按关联 ID提示配对 |
+| 民生、微众 | 民生借记 PDF／信用卡 CSV；微众借记 PDF |
+| 汇丰香港、BMO、TD | 汇丰借记／信用卡 CSV、BMO 借记／信用卡 CSV、TD 无表头 CSV |
+| 中国银行 PDF | 借记流水、按币种分区的信用卡明细 |
+| 京东、美团、随手记 | 支付账单、App／网页分表／随手云；随手记按关联 ID提示配对 |
 
 表格读取在本机完成，SheetJS CE 0.20.3 随 ZIP 打包；银行及记账平台的 XLS/XLSX 与同构 CSV共用渠道列映射。格式兼容性目前以合成样本及参考源码为依据，不宣称已覆盖每家机构所有导出版本。
 
@@ -34,7 +38,7 @@ pnpm --filter unified-statement-import-addon test:package
 ```
 
 在 Wealthfolio 插件设置中选择“从文件安装”，安装
-`local/unified-statement-import-addon/dist/unified-statement-import-addon-0.4.4.zip`，授权读取账户、读取活动、批量保存及转账查询／关联。从活动页“支出 → 添加活动”打开“账单导入”（移动端从导入按钮选择）。要求宿主支持 `spending-import` 清单位置；不再提供侧边栏入口，旧版宿主会忽略此入口。开发服务：`pnpm --filter unified-statement-import-addon dev:server`。
+`local/unified-statement-import-addon/dist/unified-statement-import-addon-0.5.0.zip`，授权读取账户、读取活动、批量保存及转账查询／关联。从活动页“支出 → 添加活动”打开“账单导入”（移动端从导入按钮选择）。要求宿主支持 `spending-import` 清单位置；不再提供侧边栏入口，旧版宿主会忽略此入口。开发服务：`pnpm --filter unified-statement-import-addon dev:server`。
 
 ## 使用
 
