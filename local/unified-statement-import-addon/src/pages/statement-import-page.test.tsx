@@ -92,6 +92,16 @@ function context(saved = JSON.stringify({ 账户余额: "cash" }), accounts: Acc
   return { ctx, storage, saveMany, stored };
 }
 
+// happy-dom has no layout. TanStack Virtual reads client dimensions in
+// newer releases and offset dimensions in older linked host builds.
+function mockGridViewport() {
+  const dimensions = ["clientHeight", "clientWidth", "offsetHeight", "offsetWidth"] as const;
+  const spies = dimensions.map((key) =>
+    vi.spyOn(HTMLElement.prototype, key, "get").mockReturnValue(key.endsWith("Height") ? 600 : 1200),
+  );
+  return () => spies.forEach((spy) => spy.mockRestore());
+}
+
 async function click(text: string) {
   const button = Array.from(document.querySelectorAll("button")).find((item) =>
     item.textContent?.includes(text),
@@ -658,9 +668,7 @@ describe("shared statement wizard", () => {
   });
 
   it("分组补齐保留审核页逐行修改的性质和账户，并保留金额", async () => {
-    // Give the virtualized grid a viewport in happy-dom so its editors mount.
-    const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600);
-    const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(1200);
+    const restoreViewport = mockGridViewport();
     try {
       const { ctx, stored } = context(undefined, [account(), account("manual")]);
       await renderPage(ctx);
@@ -688,8 +696,7 @@ describe("shared statement wizard", () => {
       expect(stored[1]).toMatchObject({ activityType: "DEPOSIT", accountId: "manual", amount: "15.00" });
       expect(stored[2]).toMatchObject({ activityType: "WITHDRAWAL", accountId: "cash", amount: "20.00" });
     } finally {
-      height.mockRestore();
-      width.mockRestore();
+      restoreViewport();
     }
   });
 
@@ -706,8 +713,7 @@ describe("shared statement wizard", () => {
     expect(container.textContent).toContain("错误不能通过核对放行");
   });
   it("大量异常流水分页核对，第二页编辑不会改动其他页", async () => {
-    const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600);
-    const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(1200);
+    const restoreViewport = mockGridViewport();
     try {
       const { ctx, stored } = context(undefined, [account(), account("manual")]);
       await renderPage(ctx);
@@ -737,8 +743,7 @@ describe("shared statement wizard", () => {
       expect(stored.findIndex((entry) => entry.accountId === "manual")).toBe(line - 2);
       expect(stored[51].accountId).toBe("cash");
     } finally {
-      height.mockRestore();
-      width.mockRestore();
+      restoreViewport();
     }
   }, 30_000);
   it.each(["ltr", "rtl"])("%s 缺失付款方式在映射项下展示全部六笔关联流水", async (direction) => {
