@@ -169,6 +169,7 @@ export function ImportReviewTable<T>({
   canReview,
   canSelect,
   filters,
+  batchActions,
   onDataChange,
   getCellState,
   pageSize,
@@ -183,6 +184,7 @@ export function ImportReviewTable<T>({
   canReview?(row: T): boolean;
   canSelect?(row: T): boolean;
   filters?: ReactNode;
+  batchActions?: (selected: T[], clearSelection: () => void) => ReactNode;
   onDataChange?: Parameters<typeof useDataGrid<T>>[0]["onDataChange"];
   getCellState?: (rowIndex: number, columnId: string) => {
     type: "error" | "warning";
@@ -334,6 +336,7 @@ export function ImportReviewTable<T>({
               标记已核对
             </Button>
           )}
+          {batchActions?.(selected, () => grid.table.resetRowSelection())}
           <Button variant="ghost" onClick={() => grid.table.resetRowSelection()}>
             清除选择
           </Button>

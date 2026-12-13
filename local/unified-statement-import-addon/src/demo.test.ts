@@ -14,6 +14,60 @@ import { investmentCashKind, investmentSignature, investmentTreatment, isInvestm
 import { createSubmitter } from "./import/session";
 import { account, activity } from "./test-fixtures";
 
+it.skipIf(!process.env.STATEMENT_TIANTIAN_PDF)("本地天天基金 PDF：自动识别、解析、模拟提交与重导", async () => {
+  const path = process.env.STATEMENT_TIANTIAN_PDF!;
+  const pdfRoot = dirname(createRequire(import.meta.url).resolve("pdfjs-dist/package.json"));
+  const document = await parseStatement(new Uint8Array(readFileSync(path)), "local-tiantian.pdf", {
+    password: process.env.STATEMENT_TIANTIAN_PASSWORD || undefined,
+    assets: {
+      getBlob: async (asset) => new Blob([readFileSync(join(pdfRoot, asset.replace(/^dist\/assets\/pdf\//, "")))]),
+    },
+  });
+  assert(document.parserId === "tiantian-fund", "未自动识别为天天基金");
+  assert(document.rows.length > 0, "未解析出明细");
+  assert(document.rows.every((row) => !row.error), "包含解析错误");
+  const ttAccount = { ...account("tt-sec", "SECURITIES"), name: "天天基金" };
+  const accounts = [account(), ttAccount];
+  const decisions = Object.fromEntries(
+    document.rows
+      .filter((row) => row.source.investment?.legs.length)
+      .map((row) => {
+        const legs = row.source.investment!.legs;
+        const fundAssets = Object.fromEntries(
+          legs.map((leg) => [legKey(leg), { id: "local-tt-" + leg.code, symbol: leg.code, quoteMode: "MANUAL" as const }]),
+        );
+        return [rowKey(row), { fundAssets, fundChecked: investmentSignature(legs, ttAccount.id, fundAssets) }];
+      }),
+  );
+  const stored: Activity[] = [];
+  const host = {
+    accounts: { getAll: async () => accounts },
+    activities: {
+      getAll: async () => [...stored],
+      saveMany: async ({ creates = [] }: ActivityBulkMutationRequest) => {
+        const created = creates.map((create, index) => ({
+          ...activity(create, `tt-${stored.length + index}`),
+          assetId: create.asset?.id,
+          quantity: create.quantity == null ? null : String(create.quantity),
+          unitPrice: create.unitPrice == null ? null : String(create.unitPrice),
+          fee: String(create.fee ?? "0"),
+          tax: String(create.tax ?? "0"),
+        }));
+        stored.push(...created);
+        return { created, updated: [], deleted: [], createdMappings: [], errors: [] };
+      },
+    },
+  };
+  const reviewed = buildPreview(document.rows, accounts, stored, {}, decisions, [], { recognizeInvestments: true });
+  const bad = reviewed.filter((entry) => ["error", "review"].includes(entry.status));
+  assert(bad.length === 0, `仍有未就绪行：${bad.map((e) => `${e.row.source.lineNumber}:${e.reason}`).join("；")}`);
+  const submit = createSubmitter(host);
+  const result = await submit(document.rows, {}, decisions, reviewed, [], { recognizeInvestments: true });
+  assert(result.outcome === "success" && result.created > 0, "模拟保存失败");
+  const repeated = buildPreview(document.rows, accounts, stored, {}, decisions, [], { recognizeInvestments: true });
+  assert(repeated.every((entry) => entry.status === "duplicate" || entry.status === "excluded"), "重导未全部查重或跳过");
+}, 30_000);
+
 it.skipIf(!process.env.STATEMENT_COMPOSITE_PDF)("本地 PDF：余额链流水模拟导入及重导", async () => {
   const pdfRoot = dirname(createRequire(import.meta.url).resolve("pdfjs-dist/package.json"));
   const document = await parseStatement(new Uint8Array(readFileSync(process.env.STATEMENT_COMPOSITE_PDF!)), "local.pdf", {

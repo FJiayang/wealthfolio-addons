@@ -36,7 +36,7 @@ describe("预览、来源和重复检测", () => {
     expect(neutral.every((entry) => entry.status === "excluded" && !entry.create)).toBe(true);
     expect(preview.filter((entry) => entry.reason === "不计收支，默认跳过个人记账")).toHaveLength(20);
   });
-  it("不计收支默认跳过，恢复后必须补齐，交易关闭不能恢复", () => {
+  it("不计收支默认跳过，恢复后必须补齐；交易关闭默认未导入但可恢复并需确认", () => {
     const parsed = rows(csvRow({ direction: "不计收支", method: "因公付" }));
     expect(buildPreview(parsed, [], [], {}, {})[0]).toMatchObject({
       status: "excluded",
@@ -63,9 +63,24 @@ describe("预览、来源和重复检测", () => {
       buildPreview(parsed, [cash], [], {}, { 2: { ...restored, confirmed: true } })[0].status,
     ).toBe("ready");
     const closed = rows(csvRow({ direction: "不计收支", status: "交易关闭" }));
+    // 默认硬跳过 → 未导入（交易已关闭）。
+    expect(buildPreview(closed, [cash], [], {}, {})[0]).toMatchObject({
+      status: "excluded",
+      skip: "closed",
+      reason: "交易关闭，未导入",
+    });
+    // 恢复后未确认仍不放行。
     expect(
-      buildPreview(closed, [cash], [], {}, { 2: { ...restored, confirmed: true } })[0],
-    ).toMatchObject({ status: "excluded", reason: "交易关闭" });
+      buildPreview(closed, [cash], [], mapping, { 2: { excluded: false, kind: "expense" as const, accountId: "cash" } })[0],
+    ).toMatchObject({ status: "review", reason: "交易已关闭或已撤销，确认无误后才会导入" });
+    // 明确确认后才可导入。
+    expect(
+      buildPreview(closed, [cash], [], mapping, { 2: { excluded: false, confirmed: true, kind: "expense" as const, accountId: "cash" } })[0],
+    ).toMatchObject({ status: "ready" });
+    // 用户仍可再次排除。
+    expect(
+      buildPreview(closed, [cash], [], mapping, { 2: { excluded: true } })[0],
+    ).toMatchObject({ status: "excluded", skip: "user" });
     const refund = rows(csvRow({ direction: "不计收支", status: "退款成功" }));
     expect(buildPreview(refund, [cash], [], mapping, {})[0]).toMatchObject({
       status: "ready",

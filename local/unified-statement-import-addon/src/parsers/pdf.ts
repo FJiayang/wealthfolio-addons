@@ -219,7 +219,7 @@ export async function openPdf(bytes: Uint8Array, options: PdfOptions = {}): Prom
   }
 }
 
-export async function readPdfTables(bytes: Uint8Array, options: PdfOptions = {}) {
+export async function readPdfPages(bytes: Uint8Array, options: PdfOptions = {}): Promise<PdfPage[]> {
   const document = await openPdf(bytes, options);
   try {
     const pages: PdfPage[] = [];
@@ -230,6 +230,11 @@ export async function readPdfTables(bytes: Uint8Array, options: PdfOptions = {})
       pages.push({ number, words: content.items.flatMap((item) => "str" in item && item.str.trim() ? [{ text: item.str, x: item.transform[4], y: height - item.transform[5], width: item.width }] : []) });
     }
     if (!pages.some((page) => page.words.length)) throw new Error("扫描件暂不支持，请导出文字型 PDF。");
-    return extractPdfTables(pages, options.channel);
+    return pages;
   } finally { await document.destroy(); }
+}
+
+export async function readPdfTables(bytes: Uint8Array, options: PdfOptions = {}) {
+  const pages = await readPdfPages(bytes, options);
+  return extractPdfTables(pages, options.channel);
 }

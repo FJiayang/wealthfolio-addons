@@ -9,9 +9,9 @@ import type { ActivityBulkMutationRequest } from "@wealthfolio/addon-sdk";
 
 const header = "记账日期,货币,交易金额,联机余额,交易摘要,对手信息";
 const transactions = [
-  "2025-01-01,CNY,100.00,100.00,朝朝宝转出,虚构理财",
+  "2025-01-01,CNY,100.00,100.00,基金赎回,虚构理财",
   "2025-01-01,CNY,-100.00,0.00,一网通支付,虚构基金公司",
-  "2025-01-01,CNY,100.00,100.00,朝朝宝转出,虚构理财",
+  "2025-01-01,CNY,100.00,100.00,基金赎回,虚构理财",
   "2025-01-01,CNY,-100.00,0.00,一网通支付,虚构基金公司",
 ];
 const accounts = [account(), account("wealth", "SECURITIES"), account("fund", "SECURITIES")];
@@ -147,7 +147,7 @@ describe("复合来源身份与余额链", () => {
     source.statementDigest = "f".repeat(64);
     expect(() => preview(rows, [broken])).toThrow("已有账目的导入来源信息不完整");
   });
-  it("跨渠道投资资金仅在双方候选唯一时合并来源，多候选保留独立流水", async () => {
+  it("跨渠道投资资金仅在双方候选唯一时合并来源，多候选等待用户选择", async () => {
     const lines = transactions.map((line) => line.replace("一网通支付,虚构基金公司", "基金申购,天天基金"));
     const bankRows = (await parse(lines)).filter((row) => row.source.direction === "支出");
     const payment = parseStatementSync(new TextEncoder().encode([HEADER, csvRow({ id: "payment", direction: "支出", description: "基金申购" })].join("\n")), "payment.csv").rows[0];
@@ -159,7 +159,7 @@ describe("复合来源身份与余额链", () => {
     expect(unique[1].creates).toHaveLength(0);
     expect(unique[1].reason).toContain("不重复生成转账");
     const ambiguous = preview([...bankRows, payment]);
-    expect(ambiguous.every((entry) => entry.creates?.length === 2)).toBe(true);
+    expect(ambiguous.every((entry) => entry.status === 'review' && !entry.creates?.length)).toBe(true);
     expect(ambiguous.every((entry) => !entry.reason.includes("不重复生成转账"))).toBe(true);
   });
   it.each([0, 1])("只保存第 %i 腿后安全补齐另一腿，已修改时阻断", async (savedIndex) => {

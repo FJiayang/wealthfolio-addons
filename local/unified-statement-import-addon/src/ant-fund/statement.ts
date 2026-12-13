@@ -111,7 +111,7 @@ export function mergePageTables(pages: StatementPage[]): StatementRow[] {
   return rows;
 }
 
-async function openStatement(data: Uint8Array, assets: Pick<AddonAssets, "getBlob">) {
+async function openStatement(data: Uint8Array, assets: Pick<AddonAssets, "getBlob">, password?: string) {
   const resourceData = new Map<string, Uint8Array>();
   let resourceMissing = false;
   for (const name of PDF_RESOURCES) {
@@ -146,6 +146,7 @@ async function openStatement(data: Uint8Array, assets: Pick<AddonAssets, "getBlo
   }
   const parser = new PDFParse({
     data,
+    ...(password ? { password } : {}),
     CMapReaderFactory,
     StandardFontDataFactory,
     useWorkerFetch: false,
@@ -187,8 +188,9 @@ export async function parseStatement(
   assets: Pick<AddonAssets, "getBlob">,
   onProgress: (page: number, total: number) => void,
   signal?: AbortSignal,
+  password?: string,
 ): Promise<StatementRow[]> {
-  const { parser, checkResources } = await openStatement(data, assets);
+  const { parser, checkResources } = await openStatement(data, assets, password);
   try {
     const text = await parser.getText({ partial: [1] });
     checkResources();

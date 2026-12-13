@@ -81,16 +81,24 @@ describe("新增银行的参考导出格式", () => {
     for (const currency of [undefined, "CAD"])
       expect((await parseStatement(bytes, "synthetic.csv", { currency })).rows[0].source.currency).toBe("USD");
   });
-  it("银行申购、基金销售机构默认跳过，不能确认成消费", async () => {
+  it("银行申购、基金销售机构解析层保留，预览层在开关关闭时默认跳过以防误记普通消费", async () => {
     const document = await parseStatement(csv([
       ["记账日期", "货币", "交易金额", "联机余额", "交易摘要", "对手信息"],
       ["2025-01-01", "CNY", "-10.00", "90.00", "申购", "虚构理财有限责任公司"],
       ["2025-01-02", "CNY", "-10.00", "80.00", "支付", "虚构基金销售公司"],
     ]), "synthetic.csv", { sourceAccount: "synthetic-account" });
     for (const row of document.rows) {
-      expect(row.parseStatus).toBe("softSkip");
-      expect(row.unsupportedReason).toContain("勾选‘识别投资交易流水’");
+      expect(row.parseStatus).toBe("ok");
+      expect(row.unsupportedReason).toBeUndefined();
     }
+    // 未开启识别时归入 investment-off 未导入（不误记普通支出）；开启后进入投资候选。
+    const decisions = Object.fromEntries(document.rows.map((row) => [rowKey(row), { accountId: "cash" }]));
+    expect(
+      buildPreview(document.rows, [account()], [], {}, decisions).every(
+        (entry) => entry.status === "excluded" && entry.skip === "investment-off",
+      ),
+    ).toBe(true);
+    expect(buildPreview(document.rows, [account()], [], {}, decisions, [], { recognizeInvestments: true })[0].status).toBe("review");
   });
   it("掩码账户保留完整尾号，不截断成前四位", async () => {
     const document = await parseStatement(csv([

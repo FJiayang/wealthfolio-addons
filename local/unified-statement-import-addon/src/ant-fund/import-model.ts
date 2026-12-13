@@ -76,7 +76,17 @@ function decimal(value: string) {
   return new Decimal(value);
 }
 
+export function isCashDividend(leg: DraftLeg): boolean {
+  return leg.activityType === "DIVIDEND" && leg.subtype === "CASH";
+}
+
 export function unitPrice(leg: DraftLeg) {
+  if (isCashDividend(leg)) {
+    const amount = decimal(leg.amount);
+    const charges = decimal(leg.fee).plus(decimal(leg.tax ?? "0"));
+    if (!amount.gt(0) || !charges.isZero()) throw new StatementError("amount");
+    return undefined;
+  }
   const amount = decimal(leg.amount),
     quantity = decimal(leg.quantity),
     fee = decimal(leg.fee);
@@ -92,7 +102,7 @@ export function unitPrice(leg: DraftLeg) {
     throw new StatementError("amount");
   if (leg.unitPrice) {
     const price = decimal(leg.unitPrice);
-    if (!price.gt(0) || !price.mul(quantity).minus(gross).abs().lte("0.01"))
+    if (!price.gt(0) || !price.mul(quantity).minus(gross).abs().lte("0.02"))
       throw new StatementError("amount");
     return price.toString();
   }
@@ -134,11 +144,11 @@ export function toImportRequest(
             symbolName: leg?.name,
             date: leg?.date ? leg.date + "T00:00:00Z" : "",
             amount: leg?.amount,
-            quantity: leg?.quantity,
+            quantity: leg && isCashDividend(leg) ? undefined : leg?.quantity,
             fee: leg?.fee,
             tax: leg?.tax,
             unitPrice: price,
-            subtype: leg?.subtype ?? (leg?.activityType === "DIVIDEND" ? "DRIP" : undefined),
+            subtype: leg && isCashDividend(leg) ? undefined : (leg?.subtype ?? (leg?.activityType === "DIVIDEND" ? "DRIP" : undefined)),
             instrumentType: "EQUITY",
             isDraft: true,
             isValid: false,

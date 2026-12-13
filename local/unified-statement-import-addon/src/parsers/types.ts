@@ -17,6 +17,8 @@ export const entryActivityTypes: Record<EntryKind, string> = {
 
 export interface StatementSource {
   investment?: FundTransaction;
+  // 基金侧平台标识取自文件本身，不再一律视为蚂蚁基金。
+  platform?: string;
   pageNumber?: number;
   pageLineNumber?: number;
   sourceAccount?: string;
@@ -57,6 +59,8 @@ export interface StatementSource {
 
 export interface StatementRow {
   investmentCandidate?: boolean;
+  // 命中钱包白名单的规则名；命中即不进入投资候选。
+  walletRule?: string;
   rowId?: string;
   parseStatus?: "ok" | "softSkip" | "hardSkip" | "fatal";
   skipReason?: string;
@@ -72,6 +76,15 @@ export interface StatementRow {
 }
 
 export interface StatementParser {
+  capabilities?: {
+    kind: "payment" | "bank" | "fund" | "broker";
+    trades?: boolean;
+    funding?: boolean;
+    cashAccount?: boolean;
+    matchTradeAmount?: boolean;
+    institution?: (source: StatementSource) => string | undefined;
+    evidence?: (source: StatementSource, peer: StatementSource) => string | undefined;
+  };
   variants?: readonly { id: string; label: string }[];
   previewColumns: readonly { field: keyof StatementSource; label: string }[];
   categoryLabel?: string;

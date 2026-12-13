@@ -205,10 +205,10 @@ describe("P1–P4 渠道 golden", () => {
     expect(preview[0].creates).toHaveLength(1);
     expect(preview[0].create?.subtype).toBe("REFUND");
   });
-  it("无法提取的手续费及基金记录不能仅通过已核对放行", async () => {
+  it("无法提取的手续费不能仅通过已核对放行；理财记录按普通收支导入", async () => {
     for (const [type, remark, expectedStatus] of [
       ["商户消费", "服务费待确认", "review"],
-      ["购买理财通", "", "excluded"],
+      ["购买理财通", "", "ready"],
     ]) {
       const values = fixture(0);
       values[1] = [...values[1]];

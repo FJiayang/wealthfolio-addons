@@ -2,22 +2,27 @@ import { AlertFeedback, Button, Collapsible, CollapsibleTrigger, CollapsibleCont
 import { savedAssociations } from "../import/associations";
 import { sourceKey, type ExistingActivity, type PreviewRow } from "../import/ledger";
 
-export function StatementAssociations({ preview, activities, disabled, onCancelPreview, onCancelSaved }: {
+export function StatementAssociations({ preview, activities, disabled, onCancelPreview, onCancelSaved, mode = "all" }: {
   preview: PreviewRow[]; activities: ExistingActivity[]; disabled: boolean;
   onCancelPreview(entry: PreviewRow, peerKey: string): void;
   onCancelSaved(id: string): void;
+  mode?: "all" | "preview" | "saved";
 }) {
   const { formatAmount } = useAmountFormatting();
   const pending = new Map<string, PreviewRow>();
-  for (const entry of preview) if (entry.association && entry.status === "ready")
-    pending.set(JSON.stringify([sourceKey(entry.row.source), entry.association.peerSourceKey].sort()), entry);
-  let saved: ReturnType<typeof savedAssociations>;
-  try { saved = savedAssociations(activities); }
-  catch (error) { return <AlertFeedback variant="error" title="关联信息无法读取">{error instanceof Error ? error.message : "请刷新核对"}</AlertFeedback>; }
+  if (mode !== "saved") {
+    for (const entry of preview) if (entry.association && entry.status === "ready")
+      pending.set(JSON.stringify([sourceKey(entry.row.source), entry.association.peerSourceKey].sort()), entry);
+  }
+  let saved: ReturnType<typeof savedAssociations> = [];
+  if (mode !== "preview") {
+    try { saved = savedAssociations(activities); }
+    catch (error) { return <AlertFeedback variant="error" title="关联信息无法读取">{error instanceof Error ? error.message : "请刷新核对"}</AlertFeedback>; }
+  }
   if (!pending.size && !saved.length) return null;
   return <div className="space-y-3">
     {pending.size > 0 && <AlertFeedback variant="success" title={`已自动关联 ${pending.size} 笔银行与三方流水`}>
-      <p>银行记录实际扣款，三方记录金额为零，保留原始金额和交易明细。</p>
+      <p>银行记录保留实际扣款并补全三方商户与分类备注（供系统自动分类），三方记录金额为零并保留原始凭据。</p>
       {[...pending.values()].map((entry) => <div key={sourceKey(entry.row.source)} className="mt-2 flex flex-wrap items-center justify-between gap-2">
         <span>{entry.row.source.originalTime} · {entry.row.source.merchant || entry.row.source.description} · {formatAmount(entry.association!.originalAmount, entry.row.source.currency, false)}</span>
         <Button variant="outline" size="sm" disabled={disabled} onClick={() => onCancelPreview(entry, entry.association!.peerSourceKey)}>取消本次关联</Button>

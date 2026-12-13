@@ -92,6 +92,16 @@ function context(saved = JSON.stringify({ 账户余额: "cash" }), accounts: Acc
   return { ctx, storage, saveMany, stored };
 }
 
+// happy-dom has no layout. TanStack Virtual reads client dimensions in
+// newer releases and offset dimensions in older linked host builds.
+function mockGridViewport() {
+  const dimensions = ["clientHeight", "clientWidth", "offsetHeight", "offsetWidth"] as const;
+  const spies = dimensions.map((key) =>
+    vi.spyOn(HTMLElement.prototype, key, "get").mockReturnValue(key.endsWith("Height") ? 600 : 1200),
+  );
+  return () => spies.forEach((spy) => spy.mockRestore());
+}
+
 async function click(text: string) {
   const button = Array.from(document.querySelectorAll("button")).find((item) =>
     item.textContent?.includes(text),
@@ -146,7 +156,7 @@ describe("shared statement wizard", () => {
     const accounts = [account(), account("fund", "SECURITIES")];
     const mappings = Object.fromEntries(document.rows.map((row) => [mappingKey(row.source), "cash"]));
     const preview = buildPreview(document.rows, accounts, [], mappings, {}, [], { recognizeInvestments: true });
-    const target = preview.find((entry) => /朝朝宝\s*转出/.test(entry.row.source.description));
+    const target = preview.find((entry) => /基金赎回/.test(entry.row.source.description));
     expect(Boolean(target)).toBe(true);
     const { ctx } = context("", accounts);
     function RealFunding() {
@@ -230,8 +240,8 @@ describe("shared statement wizard", () => {
     const input = container.querySelector('input[type="file"]')!;
     Object.defineProperty(input, "files", { configurable: true, value: [file] });
     await act(async () => input.dispatchEvent(new Event("change", { bubbles: true })));
-    expect(toggle.hasAttribute("data-disabled")).toBe(true);
-    await act(async () => toggle.click());
+    // P0：识别开关添加文件后仍可切换，不再锁死。
+    expect(toggle.hasAttribute("data-disabled")).toBe(false);
     expect(toggle.getAttribute("aria-checked")).toBe("true");
     await click("补齐映射");
     await click("保存映射并预览");
@@ -325,9 +335,9 @@ describe("shared statement wizard", () => {
   });
   it("跨账单身份歧义展示来源，并可逐组视为新流水或本次跳过", async () => {
     const rowsText = ["账号：synthetic-card", "记账日期,货币,交易金额,联机余额,交易摘要,对手信息",
-      "2026-01-01,CNY,100.00,100.00,朝朝宝转出,合成商户",
+      "2026-01-01,CNY,100.00,100.00,基金赎回,合成商户",
       "2026-01-01,CNY,-100.00,0.00,基金申购,合成基金公司",
-      "2026-01-01,CNY,100.00,100.00,朝朝宝转出,合成商户",
+      "2026-01-01,CNY,100.00,100.00,基金赎回,合成商户",
       "2026-01-01,CNY,-100.00,0.00,基金申购,合成基金公司"];
     const previous = await parseStatement(new TextEncoder().encode(rowsText.join("\n")), "old.csv");
     const accounts = [{ ...account(), name: "招商银行" }, account("fund", "SECURITIES")];
@@ -363,7 +373,8 @@ describe("shared statement wizard", () => {
     await expandInvestmentDetails();
     expect(container.textContent).toContain("交易状态需要确认");
     const next = [...container.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.includes("保存映射并预览"))!;
-    expect(next.disabled).toBe(true);
+    // P0：未配置处理方式不再阻断向导，可继续前进，该行不会写入。
+    expect(next.disabled).toBe(false);
     expect(container.querySelector<HTMLElement>('[aria-label^="处理方式："]')!.textContent).toBe("请选择");
     await act(async () => container.querySelector<HTMLElement>('[aria-label^="处理方式："]')!.click());
     await act(async () => [...document.querySelectorAll<HTMLElement>('[data-slot="select-content"][data-open] [role="option"]')]
@@ -657,9 +668,7 @@ describe("shared statement wizard", () => {
   });
 
   it("分组补齐保留审核页逐行修改的性质和账户，并保留金额", async () => {
-    // Give the virtualized grid a viewport in happy-dom so its editors mount.
-    const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600);
-    const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(1200);
+    const restoreViewport = mockGridViewport();
     try {
       const { ctx, stored } = context(undefined, [account(), account("manual")]);
       await renderPage(ctx);
@@ -687,8 +696,7 @@ describe("shared statement wizard", () => {
       expect(stored[1]).toMatchObject({ activityType: "DEPOSIT", accountId: "manual", amount: "15.00" });
       expect(stored[2]).toMatchObject({ activityType: "WITHDRAWAL", accountId: "cash", amount: "20.00" });
     } finally {
-      height.mockRestore();
-      width.mockRestore();
+      restoreViewport();
     }
   });
 
@@ -705,8 +713,7 @@ describe("shared statement wizard", () => {
     expect(container.textContent).toContain("错误不能通过核对放行");
   });
   it("大量异常流水分页核对，第二页编辑不会改动其他页", async () => {
-    const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600);
-    const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(1200);
+    const restoreViewport = mockGridViewport();
     try {
       const { ctx, stored } = context(undefined, [account(), account("manual")]);
       await renderPage(ctx);
@@ -736,8 +743,7 @@ describe("shared statement wizard", () => {
       expect(stored.findIndex((entry) => entry.accountId === "manual")).toBe(line - 2);
       expect(stored[51].accountId).toBe("cash");
     } finally {
-      height.mockRestore();
-      width.mockRestore();
+      restoreViewport();
     }
   }, 30_000);
   it.each(["ltr", "rtl"])("%s 缺失付款方式在映射项下展示全部六笔关联流水", async (direction) => {
@@ -770,10 +776,10 @@ describe("shared statement wizard", () => {
     expect(container.querySelector('[aria-label="流水明细：未提供付款方式"]')!.querySelectorAll("tbody tr")).toHaveLength(6);
     expect(saveMany).not.toHaveBeenCalled();
   });
-  it("先选择格式，解析后留在上传页，下一步进入映射且不写账目", async () => {
+  it("支持直接拖拽自动识别渠道，解析后留在上传页，下一步进入映射且不写账目", async () => {
     const { ctx, saveMany } = context();
     await renderPage(ctx);
-    expect(container.querySelector('input[type="file"]')).toBeNull();
+    expect(container.querySelector('input[type="file"]')).not.toBeNull();
     await upload([csvRow()], false);
     expect(container.querySelector('[aria-current="step"]')?.getAttribute("aria-label")).toContain(
       "上传",
@@ -784,14 +790,15 @@ describe("shared statement wizard", () => {
     expect(saveMany).not.toHaveBeenCalled();
   });
 
-  it("缺失记账性质阻断映射，选中问题记录后可从顶部跳过", async () => {
+  it("缺失记账性质不再阻断映射，选中问题记录后可从顶部跳过", async () => {
     const { ctx, saveMany } = context();
     await renderPage(ctx);
     await upload([csvRow(), csvRow({ id: "pending", direction: "未知" })]);
     const next = [...container.querySelectorAll("button")].find((button) =>
       button.textContent?.includes("保存映射并预览"),
     )!;
-    expect(next.disabled).toBe(true);
+    // P0：缺失性质只影响该行，不阻断向导。
+    expect(next.disabled).toBe(false);
     await act(async () =>
       container.querySelector<HTMLElement>('[aria-label="选择性质分组 支付宝 · 未知"]')!.click(),
     );
@@ -820,13 +827,13 @@ describe("shared statement wizard", () => {
       container.querySelector<HTMLElement>('[aria-label="选择付款方式 因公付"]')!.click(),
     );
     await click("取消跳过");
-    expect(next().disabled).toBe(true);
+    expect(next().disabled).toBe(false);
     expect(container.textContent).toContain("需要补齐 · 1 类记账性质 / 1 笔流水");
     expect(container.textContent).toContain("请补齐账户映射");
     expect(saveMany).not.toHaveBeenCalled();
     await click("上一步");
     await click("补齐映射");
-    expect(next().disabled).toBe(true);
+    expect(next().disabled).toBe(false);
     await click("上一步");
     await click("移除文件");
     const discard = [...document.querySelector('[role="alertdialog"]')!.querySelectorAll("button")]
@@ -918,16 +925,14 @@ describe("shared statement wizard", () => {
     expect(storage.set).toHaveBeenCalledWith(MAPPING_V2_KEY, JSON.stringify({ [scoped(method)]: "card" }));
     await click("提交确认");
     await click("导入 1 笔");
-    await click("开始新导入");
-    await upload([csvRow({ method })]);
-    expect(container.textContent).toContain("已保存");
-    await click("保存映射并预览");
+    await click("导入其他文件");
+    await upload([csvRow({ method })],false);
+    await click("核对流水");
+    expect(container.textContent).toContain("修改账户映射");
     expect(saveMany).toHaveBeenCalledTimes(1);
-    expect(
-      Array.from(container.querySelectorAll("dl > div"))
-        .find((item) => item.querySelector("dt")?.textContent === "重复")!
-        .querySelector("dd")!.textContent,
-    ).toBe("1");
+    const skippedList = container.querySelector('[aria-label="未导入清单"]');
+    expect(skippedList?.textContent).toContain("已导入（重复）");
+    expect(skippedList?.textContent).toContain("1 笔");
   });
 
   it("多个高置信候选不自动选择，候选之外的人工选择仍可使用", async () => {
@@ -968,7 +973,8 @@ describe("shared statement wizard", () => {
       "请选择",
     );
     await click("保存映射并预览");
-    expect(storage.set).not.toHaveBeenCalled();
+    // 清空后保存的是不含该付款方式的空映射，不会重新填回。
+    expect(storage.set).toHaveBeenCalledWith(MAPPING_V2_KEY, "{}");
   });
 
   it("保存映射优先于自动推断，账户已不存在时刷新清除有效选择", async () => {
@@ -990,7 +996,7 @@ describe("shared statement wizard", () => {
       Array.from(container.querySelectorAll("button")).find((button) =>
         button.textContent?.includes("保存映射并预览"),
       )!.disabled,
-    ).toBe(true);
+    ).toBe(false);
   });
 
   it("切换宿主语言后保持中文及已上传数据，仅在确认后保存", async () => {
@@ -1008,8 +1014,8 @@ describe("shared statement wizard", () => {
       sources: [{ amount: "1234.56", originalTime: "2025/12/31 14:23" }],
     });
     expect(container.textContent).toContain("已新增 1 笔");
-    expect(ctx.api.navigation.navigate).toHaveBeenCalledWith("/activities?tab=spending");
-    expect(ctx.api.toast.success).toHaveBeenCalledWith("导入成功，分类由系统后台处理");
+    expect(ctx.api.navigation.navigate).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("继续处理");
     expect(ctx.router.setLeaveGuard).toHaveBeenLastCalledWith(false);
     expect(container.querySelector('[aria-current="step"]')).toBeNull();
     await renderPage(ctx, "zh-TW", "zh-Hant", "Asia/Taipei");
@@ -1025,6 +1031,7 @@ describe("shared statement wizard", () => {
     await click("提交确认");
     await click("导入 1 笔");
     expect(container.textContent).toContain("导入完成");
+    await click("查看收支");
     expect(container.textContent).toContain("无法打开收支页");
     expect(container.textContent).not.toContain("提交或结果核对失败");
     await click("查看收支");
@@ -1111,9 +1118,9 @@ describe("shared statement wizard", () => {
     expect(stored).toHaveLength(1);
     expect(container.textContent).toContain("已新增 1 笔");
     expect(container.querySelector('[aria-current="step"]')).toBeNull();
-    await click("开始新导入");
-    await upload();
-    await click("保存映射并预览");
+    await click("导入其他文件");
+    await upload([csvRow()],false);
+    await click("核对流水");
     const confirm = Array.from(container.querySelectorAll("button")).find((button) =>
       button.textContent?.includes("提交确认"),
     )!;
@@ -1140,7 +1147,7 @@ describe("shared statement wizard", () => {
     expect(await storage.get(MAPPING_V2_KEY)).toBe(JSON.stringify({ [scoped("账户余额")]: "cash" }));
     expect(await storage.get(MAPPING_KEY)).toBeNull();
     await act(async () => root.unmount()); root = createRoot(container);
-    await renderPage(ctx); await upload([csvRow({ id: "new-file" })]);
+    await renderPage(ctx); await upload([csvRow({ id: "new-file" })],false); await click("核对流水"); await click("修改账户映射");
     expect(container.textContent).toContain("已保存");
     await click("重置映射");
     expect(await storage.get(MAPPING_V2_KEY)).toBeNull();
@@ -1176,7 +1183,7 @@ describe("shared statement wizard", () => {
     await click("提交确认"); await click("导入 1 笔");
     expect(stored[0].accountId).toBe("manual");
   });
-  it("blocks unavailable mappings and supports reset under RTL and dark theme", async () => {
+  it("keeps unavailable mappings non-blocking and supports reset under RTL and dark theme", async () => {
     document.documentElement.dir = "rtl";
     document.documentElement.classList.add("dark");
     try {
@@ -1186,7 +1193,8 @@ describe("shared statement wizard", () => {
       const next = Array.from(container.querySelectorAll("button")).find((button) =>
         button.textContent?.includes("保存映射并预览"),
       )!;
-      expect(next.disabled).toBe(true);
+      // P0：失效的映射只让对应行保持待确认，不再禁用下一步。
+      expect(next.disabled).toBe(false);
       await click("重置映射");
       expect(storage.delete).toHaveBeenCalledWith(MAPPING_KEY);
     } finally {
@@ -1194,4 +1202,107 @@ describe("shared statement wizard", () => {
       document.documentElement.classList.remove("dark");
     }
   });
+  it("有待确认记录时导入先弹一次汇总，仍然导入只写入就绪行", async () => {
+    const { ctx, saveMany } = context();
+    await renderPage(ctx);
+    await upload([csvRow(), csvRow({ id: "pending", status: "处理中" })]);
+    await click("保存映射并预览");
+    await click("提交确认");
+    await click("导入 1 笔");
+    // P0：汇总弹窗只出现一次，明确列出不会写入的行数。
+    const dialog = document.querySelector('[role="alertdialog"]')!;
+    expect(dialog.textContent).toContain("确认导入 1 笔");
+    expect(dialog.textContent).toContain("1 笔待确认");
+    expect(saveMany).not.toHaveBeenCalled();
+    const proceed = [...dialog.querySelectorAll("button")].find((button) =>
+      button.textContent?.includes("仍然导入"),
+    )!;
+    await act(async () => proceed.click());
+    expect(saveMany).toHaveBeenCalledOnce();
+    expect(saveMany.mock.calls[0][0].creates).toHaveLength(1);
+  });
+  it("未导入清单按原因分组，恢复关闭交易后需确认才入账", async () => {
+    const { ctx, saveMany } = context();
+    await renderPage(ctx);
+    await upload([csvRow(), csvRow({ id: "closed", status: "交易关闭" })]);
+    await click("保存映射并预览");
+    // P0：已关闭交易不再静默丢弃，而是出现在未导入清单且可恢复。
+    expect(container.textContent).toContain("未导入 · 1 笔");
+    expect(container.textContent).toContain("交易已关闭");
+    await click("恢复导入本组");
+    // 恢复后该行离开未导入清单、回到待确认（需用户核对确认），不再显示在未导入里。
+    expect(container.textContent).not.toContain("未导入 · 1 笔");
+    expect(container.textContent).toContain("还有 1 笔待确认或错误记录");
+    expect(container.textContent).toContain("已恢复所选分组");
+    await click("提交确认");
+    await click("导入 1 笔");
+    const proceed = [...document.querySelector('[role="alertdialog"]')!.querySelectorAll("button")]
+      .find((button) => button.textContent?.includes("仍然导入"))!;
+    await act(async () => proceed.click());
+    // 已关闭交易恢复但未确认，仍不写入；就绪行正常导入。
+    expect(saveMany.mock.calls[0][0].creates).toHaveLength(1);
+    expect(saveMany.mock.calls[0][0].creates?.[0].comment).not.toContain("closed");
+  });
+
+  it("P0-1：默认关闭投资识别时，银行基金申购不会误当普通消费，点击开启投资识别无需重传即转投资转账", async () => {
+    const cmbCard = { ...account("cash", "CASH"), name: "招商银行" };
+    const ttSec = { ...account("tt-sec", "SECURITIES"), name: "天天基金" };
+    const { ctx, saveMany } = context("", [cmbCard, ttSec]);
+    await renderPage(ctx);
+    const file = new File([
+      "账号：synthetic-card\n记账日期,货币,交易金额,联机余额,交易摘要,对手信息\n" +
+      "2026-01-01,CNY,-30.00,970.00,餐饮消费,虚构餐厅\n" +
+      "2026-01-02,CNY,-100.00,870.00,基金申购,天天基金销售",
+    ], "synthetic-cmb.csv");
+    const input = container.querySelector('input[type="file"]')!;
+    Object.defineProperty(input, "files", { configurable: true, value: [file] });
+    await act(async () => input.dispatchEvent(new Event("change", { bubbles: true })));
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(container.textContent).toContain("synthetic-cmb.csv");
+    });
+    await click("补齐映射");
+    expect(container.textContent).toContain("检测到疑似投资流水（当前未开启投资识别）");
+    await click("保存映射并预览");
+    // 只有 30 元餐饮消费是就绪行，100 元基金申购安全留在未导入清单，不会被误记成普通支出！
+    expect(container.textContent).toContain("疑似投资（未开启投资识别）");
+    expect(container.textContent).toContain("所有 1 笔记录已就绪");
+    // 一键开启投资识别，无需重新上传，100 元基金申购自动匹配“天天基金”并变为双边投资资金转账！
+    await click("开启投资识别");
+    expect(container.textContent).not.toContain("疑似投资（未开启投资识别）");
+    expect(container.textContent).toContain("所有 2 笔记录已就绪");
+    await click("提交确认");
+    await click("导入 2 笔");
+    expect(saveMany).toHaveBeenCalledOnce();
+    const creates = saveMany.mock.calls[0][0].creates ?? [];
+    expect(creates.map((c) => [c.accountId, c.activityType, c.amount])).toEqual([
+      ["cash", "WITHDRAWAL", "30.00"],
+      ["cash", "TRANSFER_OUT", "100.00"],
+      ["tt-sec", "TRANSFER_IN", "100.00"],
+    ]);
+  });
+});
+
+it("跨页选择只接受互不占用的推荐，可撤销并保留待确认组",async()=>{
+  const {MatchReview}=await import("./statement-match-review");
+  const rows=(await parseStatement(new TextEncoder().encode([HEADER,csvRow()].join("\n")),"check.csv")).rows;
+  const subject={source:rows[0].source,accountId:"cash",amount:"12.30",key:"p",historical:false};
+  const preview=Array.from({length:12},(_,i)=>({
+    row:rows[0],status:"review" as const,reason:"多笔",amount:"12.30",accountId:"cash",
+    groups:[{id:"g"+i,kind:"payment" as const,subject:{...subject,key:"p"+i},
+      candidates:[{...subject,key:"b"+Math.min(i,10),strength:2,reason:"同日同渠道"}],
+      recommended:"b"+Math.min(i,10)}]
+  }));
+  const apply=vi.fn();
+  await act(async()=>root.render(<MatchReview accounts={[account()]} preview={preview}
+    decisions={{}} busy={false} onDecide={apply} onRepair={vi.fn()}/>));
+  await click("选择全部筛选结果");
+  await click("下一页");
+  await click("接受推荐（10）");
+  expect(container.textContent).toContain("已排除 2 组");
+  await click("确认接受推荐");
+  expect(Object.keys(apply.mock.calls[0][0])).toHaveLength(10);
+  expect(apply.mock.calls[0][0].g9.group.peer).toBe("b9");
+  await click("撤销上次操作");
+  expect(apply.mock.calls[1][0].g9).toEqual({});
 });

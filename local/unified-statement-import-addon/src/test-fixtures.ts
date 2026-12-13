@@ -47,7 +47,8 @@ export function demoFixture(): string {
 }
 
 export function account(id = "cash", accountType: Account["accountType"] = "CASH"): Account {
-  return {
+  // Older SDK builds require balance, while newer SDKs omit it from Account.
+  const fixture = {
     id,
     accountType,
     name: id,
@@ -56,10 +57,11 @@ export function account(id = "cash", accountType: Account["accountType"] = "CASH
     isActive: true,
     isArchived: false,
     isDefault: false,
-    trackingMode: "TRANSACTIONS",
+    trackingMode: "TRANSACTIONS" as const,
     createdAt: new Date(),
     updatedAt: new Date(),
   };
+  return fixture;
 }
 
 export function activity(create: ActivityCreate, id = "stored-1"): Activity {

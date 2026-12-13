@@ -21,6 +21,8 @@ export interface ImportRule {
   timeRange?: string;
   direction?: string;
   accountId?: string;
+  action?: "income" | "expense" | "transfer";
+  investmentAccountId?: string;
   ignore: boolean;
 }
 
@@ -48,6 +50,7 @@ export function validateRules(value: unknown): asserts value is ImportRule[] {
       "sourceAccount",
       "direction",
       "accountId",
+      "investmentAccountId",
       "minAmount",
       "maxAmount",
       "timeRange",
@@ -65,7 +68,8 @@ export function validateRules(value: unknown): asserts value is ImportRule[] {
         !condition.value.trim()
       )
         throw new Error("规则匹配条件不完整。");
-    if (!rule.ignore && !rule.accountId) throw new Error("规则必须指定账户或选择忽略。");
+    if(rule.action!==undefined && !["income","expense","transfer"].includes(rule.action)) throw new Error("未知交易处理方式");
+    if (!rule.ignore && !rule.accountId && !rule.action && !rule.investmentAccountId) throw new Error("规则必须指定账户、处理方式或选择忽略。");
     if (rule.minAmount) compare(rule.minAmount, "0");
     if (rule.maxAmount) compare(rule.maxAmount, "0");
     if (rule.minAmount && rule.maxAmount && compare(rule.minAmount, rule.maxAmount) > 0)
@@ -124,6 +128,8 @@ export function ruleMatches(rule: ImportRule, source: StatementSource): boolean 
 
 export function applyRules(source: StatementSource, rules: ImportRule[]) {
   let accountId: string | undefined;
+  let action: ImportRule["action"];
+  let investmentAccountId: string | undefined;
   const matched: string[] = [];
   for (const rule of rules
     .map((rule, index) => ({ rule, index }))
@@ -133,6 +139,8 @@ export function applyRules(source: StatementSource, rules: ImportRule[]) {
     matched.push(rule.name);
     if (rule.ignore) return { accountId, ignored: true, matched };
     if (rule.accountId) accountId = rule.accountId;
+    if (rule.action) action = rule.action;
+    if (rule.investmentAccountId) investmentAccountId=rule.investmentAccountId;
   }
-  return { accountId, ignored: false, matched };
+  return { accountId, action, investmentAccountId, ignored: false, matched };
 }

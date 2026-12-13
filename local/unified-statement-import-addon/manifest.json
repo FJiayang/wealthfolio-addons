@@ -1,7 +1,7 @@
 {
   "id": "unified-statement-import-addon",
   "name": "账单导入",
-  "version": "0.4.4",
+  "version": "0.5.0",
   "description": "本地解析支付平台与银行表格及 PDF，核对来源、自动关联消费、拆分手续费并关联真实转账。",
   "author": "Local fork maintainer",
   "main": "dist/addon.js",
@@ -56,6 +56,11 @@
       "category": "market",
       "functions": ["searchTicker"],
       "purpose": "通过宿主已有行情源识别并人工选择基金资产。"
+    },
+    {
+      "category": "spending",
+      "functions": ["isEnabled", "rerunRules"],
+      "purpose": "导入或关联补全三方商户与分类备注后，触发宿主已配置的消费分类规则自动归类。"
     }
   ]
 }

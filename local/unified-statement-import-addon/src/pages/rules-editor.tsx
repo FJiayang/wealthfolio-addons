@@ -192,6 +192,12 @@ export function RulesEditor({
               />
             ))}
           </div>
+          <ImportSelect label="规则处理方式" placeholder="自动识别" value={rule.action ?? ""}
+            options={[{value:"expense",label:"普通支出"},{value:"income",label:"普通收入"},{value:"transfer",label:"投资资金转账"}]}
+            onChange={value=>patch(rule.id,{action:(value || undefined) as ImportRule["action"]})}/>
+          <ImportSelect label="规则投资账户" value={rule.investmentAccountId ?? ""}
+            options={accounts.filter(a=>a.label.includes("· 证券 ·"))}
+            onChange={id=>patch(rule.id,{investmentAccountId:id || undefined})}/>
           <ImportSelect
             label="规则目标账户"
             value={rule.accountId ?? ""}
